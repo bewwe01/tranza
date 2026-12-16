@@ -73,6 +73,9 @@ struct TranscribeArgs {
     /// Use the GPU if this build supports one.
     #[arg(long)]
     gpu: bool,
+    /// Prime Whisper with a short "song lyrics" prompt (experimental).
+    #[arg(long)]
+    prompt: bool,
     /// Print the lyrics to the terminal too.
     #[arg(long)]
     print: bool,
@@ -217,6 +220,7 @@ fn transcribe_one(
         language: args.language.clone(),
         threads: args.threads,
         beam_size: args.beam,
+        lyrics_prompt: args.prompt,
         progress: Some(Arc::new(move |p| progress_bar.set_position(p.clamp(0, 100) as u64))),
         ..Options::default()
     };

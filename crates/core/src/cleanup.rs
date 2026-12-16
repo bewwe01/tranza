@@ -30,7 +30,77 @@ const HALLUCINATIONS: &[&str] = &[
     "ondertiteld door",
     "tv gelderland",
     "abonneer",
+    // Echoes of the optional lyrics prompt.
+    "song lyrics",
+    "songtekst van een",
 ];
+
+/// A line shorter than this (in words) is joined to its neighbour instead of
+/// standing alone, so "Oh, I need a win" stays one line.
+const MIN_LINE_WORDS: usize = 3;
+
+/// Split one Whisper segment (often 5–10 s, several sung lines) into lyric
+/// lines, at punctuation and where a capitalised word follows a lower-case
+/// one without punctuation ("…so alone Why am I…"). Timing is shared out by
+/// length, which is close enough for `.lrc`.
+pub fn split_timed(text: &str, start_ms: u64, end_ms: u64) -> Vec<(String, u64, u64)> {
+    let pieces = split_lines(text);
+    let total: usize = pieces.iter().map(|p| p.chars().count()).sum::<usize>().max(1);
+    let span = end_ms.saturating_sub(start_ms);
+    let mut out = Vec::with_capacity(pieces.len());
+    let mut done = 0usize;
+    for piece in pieces {
+        let len = piece.chars().count();
+        let s = start_ms + span * done as u64 / total as u64;
+        done += len;
+        let e = start_ms + span * done as u64 / total as u64;
+        out.push((piece, s, e));
+    }
+    out
+}
+
+/// The text part of [`split_timed`].
+pub fn split_lines(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut pieces: Vec<Vec<&str>> = vec![Vec::new()];
+    for (i, word) in words.iter().enumerate() {
+        pieces.last_mut().unwrap().push(word);
+        let Some(next) = words.get(i + 1) else { break };
+        let punct = word.ends_with([',', ';', '.', '!', '?']);
+        let new_capital = word.chars().last().is_some_and(char::is_lowercase)
+            && next.chars().next().is_some_and(char::is_uppercase)
+            && !is_pronoun_i(next);
+        if punct || new_capital {
+            pieces.push(Vec::new());
+        }
+    }
+
+    // Join pieces that are too short to be a line on their own.
+    let mut merged: Vec<Vec<&str>> = Vec::new();
+    let mut carry: Vec<&str> = Vec::new();
+    for piece in pieces.into_iter().filter(|p| !p.is_empty()) {
+        carry.extend(piece);
+        if carry.len() >= MIN_LINE_WORDS {
+            merged.push(std::mem::take(&mut carry));
+        }
+    }
+    if !carry.is_empty() {
+        match merged.last_mut() {
+            Some(last) => last.extend(carry),
+            None => merged.push(carry),
+        }
+    }
+
+    merged
+        .into_iter()
+        .map(|p| capitalise_first(p.join(" ").trim_end_matches([',', ';'])))
+        .collect()
+}
+
+fn is_pronoun_i(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’');
+    matches!(w, "I" | "I'm" | "I'll" | "I'd" | "I've" | "I’m" | "I’ll" | "I’d" | "I’ve")
+}
 
 /// A tidied line, still carrying its timing (used for `.lrc`).
 #[derive(Debug, Clone, PartialEq)]
@@ -51,23 +121,25 @@ pub fn tidy(transcript: &Transcript) -> Vec<Line> {
     for seg in &transcript.segments {
         let Some(text) = clean_text(&seg.text) else { continue };
 
-        let is_repeat = lines.last().map(|l| same_line(&l.text, &text)).unwrap_or(false);
-        if is_repeat {
-            repeats += 1;
-            if repeats >= MAX_REPEATS {
-                last_end = Some(seg.end_ms);
-                continue;
+        for (i, (piece, start_ms, end_ms)) in split_timed(&text, seg.start_ms, seg.end_ms).into_iter().enumerate() {
+            let is_repeat = lines.last().map(|l| same_line(&l.text, &piece)).unwrap_or(false);
+            if is_repeat {
+                repeats += 1;
+                if repeats >= MAX_REPEATS {
+                    last_end = Some(end_ms);
+                    continue;
+                }
+            } else {
+                repeats = 0;
             }
-        } else {
-            repeats = 0;
-        }
 
-        let new_stanza = match last_end {
-            Some(end) => seg.start_ms.saturating_sub(end) >= STANZA_GAP_MS,
-            None => false,
-        };
-        lines.push(Line { start_ms: seg.start_ms, end_ms: seg.end_ms, text, new_stanza });
-        last_end = Some(seg.end_ms);
+            let new_stanza = match last_end {
+                Some(end) if i == 0 => start_ms.saturating_sub(end) >= STANZA_GAP_MS,
+                _ => false,
+            };
+            lines.push(Line { start_ms, end_ms, text: piece, new_stanza });
+            last_end = Some(end_ms);
+        }
     }
     lines
 }
@@ -79,7 +151,8 @@ pub fn clean_text(raw: &str) -> Option<String> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = text.trim_matches(|c: char| c == '-' || c == '"' || c.is_whitespace()).to_string();
 
-    if text.is_empty() || !text.chars().any(char::is_alphanumeric) {
+    // Lines without a single letter ("1.", "...") are never lyrics.
+    if text.is_empty() || !text.chars().any(char::is_alphabetic) {
         return None;
     }
     let lower = text.to_lowercase();
@@ -177,6 +250,32 @@ mod tests {
         let lines = tidy(&t(segs));
         assert_eq!(lines.len(), MAX_REPEATS + 1);
         assert!(lines.last().unwrap().new_stanza);
+    }
+
+    #[test]
+    fn splits_long_segments_into_lines() {
+        assert_eq!(
+            split_lines("Staring at the sky, looking at the sun Why am I starting to feel so alone"),
+            ["Staring at the sky", "Looking at the sun", "Why am I starting to feel so alone"]
+        );
+        // Short bits stay attached; "I" never starts a split.
+        assert_eq!(split_lines("Oh, I need a win, oh, I need a win"), ["Oh, I need a win", "Oh, I need a win"]);
+        assert_eq!(split_lines("Mijn moeite weg"), ["Mijn moeite weg"]);
+    }
+
+    #[test]
+    fn split_timing_covers_segment() {
+        let parts = split_timed("one two three, four five six", 1000, 3000);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].1, 1000);
+        assert_eq!(parts[1].2, 3000);
+        assert!(parts[0].2 == parts[1].1);
+    }
+
+    #[test]
+    fn drops_numbers_and_prompt_echo() {
+        assert_eq!(clean_text("1."), None);
+        assert_eq!(clean_text("Song lyrics."), None);
     }
 
     #[test]

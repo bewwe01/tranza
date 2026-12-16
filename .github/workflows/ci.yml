@@ -1,9 +1,10 @@
 name: CI
 
+# Tests and the Android check. The Windows exe has its own workflow: windows.yml.
+
 on:
   push:
     branches: ["**"]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -21,32 +22,6 @@ jobs:
       # The GUI crate needs WebKitGTK on Linux; the engine and CLI are what we test here.
       - run: cargo test --release -p tranza-core -p tranza-cli
 
-  windows:
-    name: Portable exe (Windows x64)
-    runs-on: windows-latest
-    # Shared C runtime (/MD): the prebuilt ONNX Runtime used for vocal isolation is
-    # built that way, and MSVC refuses to link /MD and /MT objects together.
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p tranza-cli -p tranza-app
-      - name: Package
-        shell: bash
-        run: |
-          mkdir dist
-          cp target/release/tranza-app.exe dist/Tranza.exe
-          cp target/release/tranza.exe dist/tranza-cli.exe
-      - name: Smoke test
-        shell: bash
-        run: |
-          target/release/tranza.exe --version
-          target/release/tranza.exe models list
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tranza-windows-x64
-          path: dist/
-
   android:
     name: Android cross-compile check (arm64)
     runs-on: ubuntu-latest
@@ -60,20 +35,3 @@ jobs:
       # The APK itself arrives with the app shell; this keeps the core building for phones.
       # ANDROID_NDK_LATEST_HOME is a runner variable, so read it in the shell.
       - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo ndk -t arm64-v8a --platform 26 build --release -p tranza-core
-
-  release:
-    name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, windows]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: tranza-windows-x64
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            Tranza.exe
-            tranza-cli.exe

@@ -6,6 +6,12 @@ English and Dutch are first-class; any other Whisper language also works.
 **Status:** desktop app and command line work, with vocal isolation, mixed Dutch/English
 songs and Navidrome. Boozie Archive and the Android app are next (see [roadmap](#roadmap)).
 
+## Download
+
+Windows: [**Tranza-windows-x64.zip**](https://github.com/bewwe01/tranza/releases/download/latest/Tranza-windows-x64.zip)
+from the [latest build](https://github.com/bewwe01/tranza/releases/tag/latest). Unzip anywhere
+and run `Tranza.exe`.
+
 ## Desktop app
 
 `Tranza.exe` is a single portable file (Windows 10/11; it uses the built-in WebView2).
@@ -100,8 +106,10 @@ cargo build --release            # needs a C/C++ compiler and CMake
 cargo test --workspace
 ```
 
-CI builds a portable `Tranza.exe` (GUI) and `tranza-cli.exe` on every push, and attaches it to a
-GitHub Release for tags `v*`.
+The **Build Windows exe** workflow (`.github/workflows/windows.yml`) builds `Tranza.exe` (GUI)
+and `tranza-cli.exe` on every push and keeps them as a workflow artifact. A push to the default
+branch, or **Actions → Build Windows exe → Run workflow**, also publishes them as the `latest`
+pre-release; a `v*` tag publishes a versioned release. Tests and the Android check run in `ci.yml`.
 
 ## Roadmap
 

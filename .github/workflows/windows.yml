@@ -1,0 +1,114 @@
+name: Build Windows exe
+
+# Builds the portable desktop app (Tranza.exe) and the command-line tool
+# (tranza-cli.exe) for 64-bit Windows.
+#
+# - Every push and pull request: build and keep the result as a workflow artifact.
+# - Push to the default branch, or "Run workflow" in the Actions tab: also
+#   publish it as the "latest" pre-release, a direct download without sign-in.
+# - Tag v1.2.3: publish it as release v1.2.3.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish as the "latest" pre-release
+        type: boolean
+        default: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # Shared C runtime (/MD), the default: the prebuilt ONNX Runtime used for
+      # vocal isolation is built that way, and MSVC refuses to mix /MD and /MT.
+      - name: Build
+        run: cargo build --release --locked -p tranza-cli -p tranza-app
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          target/release/tranza.exe --version
+          target/release/tranza.exe models list
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/tranza-app.exe dist/Tranza.exe
+          Copy-Item target/release/tranza.exe dist/tranza-cli.exe
+          @"
+          Tranza - song lyrics from audio, on this PC
+          Built from $env:GITHUB_SHA
+
+          Tranza.exe      the desktop app (double-click it)
+          tranza-cli.exe  the command-line tool:  tranza-cli transcribe song.mp3
+
+          Nothing to install. The speech models download on first use; put a folder
+          named "models" next to the exe to keep them here instead.
+          Needs the Microsoft Visual C++ Redistributable (x64), which almost every
+          PC already has, and WebView2, which comes with Windows 10 and 11.
+          "@ | Set-Content -Encoding utf8 dist/README.txt
+          Compress-Archive -Path dist/* -DestinationPath Tranza-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tranza-windows-x64
+          path: dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tranza-windows-x64-zip
+          path: Tranza-windows-x64.zip
+
+  publish:
+    name: Publish
+    needs: build
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Two publishes at once would fight over the "latest" release.
+    concurrency: publish-${{ github.ref }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tranza-windows-x64-zip
+      - uses: actions/download-artifact@v4
+        with:
+          name: tranza-windows-x64
+          path: dist
+
+      - name: Versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "Tranza $GITHUB_REF_NAME" \
+            Tranza-windows-x64.zip dist/Tranza.exe dist/tranza-cli.exe
+
+      - name: Rolling "latest" pre-release
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest --prerelease --target "$GITHUB_SHA" \
+            --title "Latest build ($(echo "$GITHUB_SHA" | cut -c1-7))" \
+            --notes "Built automatically from ${GITHUB_REF_NAME} at commit ${GITHUB_SHA}. Download **Tranza-windows-x64.zip**, unzip it anywhere and run **Tranza.exe**." \
+            Tranza-windows-x64.zip dist/Tranza.exe dist/tranza-cli.exe

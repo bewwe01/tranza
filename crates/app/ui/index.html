@@ -9,6 +9,7 @@
 <body>
   <div class="app">
     <section class="left">
+      <div class="left-scroll">
       <header class="brand">
         <img src="logo.png" alt="" width="36" height="36" />
         <div>
@@ -29,6 +30,7 @@
             <button data-v="auto">Auto</button>
             <button data-v="en">English</button>
             <button data-v="nl">Nederlands</button>
+            <button data-v="mixed" title="Songs that switch between Dutch and English. Transcribes both ways and keeps the best version of each line; slower.">NL + EN</button>
           </div>
         </div>
 
@@ -57,16 +59,57 @@
             <button id="reset-out" class="link" hidden>Reset</button>
           </div>
         </div>
+        <div id="outdir-note" class="note muted" hidden></div>
       </div>
 
-      <div id="drop" class="drop">
-        <div class="drop-text">
-          <strong>Drop songs or folders here</strong>
-          <span id="formats"></span>
+      <div class="tabs" id="tabs">
+        <button data-tab="files" class="on">Files</button>
+        <button data-tab="server">Navidrome</button>
+      </div>
+
+      <div id="tab-files">
+        <div id="drop" class="drop">
+          <div class="drop-text">
+            <strong>Drop songs or folders here</strong>
+            <span id="formats"></span>
+          </div>
+          <div class="drop-actions">
+            <button id="add-files" class="secondary">Add files</button>
+            <button id="add-folder" class="secondary">Add folder</button>
+          </div>
         </div>
-        <div class="drop-actions">
-          <button id="add-files" class="secondary">Add files</button>
-          <button id="add-folder" class="secondary">Add folder</button>
+      </div>
+
+      <div id="tab-server" class="server" hidden>
+        <form id="login" class="login">
+          <input id="srv-url" placeholder="Server address, e.g. 192.168.1.10:4533" autocomplete="url" spellcheck="false" />
+          <div class="row">
+            <input id="srv-user" placeholder="Username" autocomplete="username" spellcheck="false" />
+            <input id="srv-pass" type="password" placeholder="Password" autocomplete="current-password" />
+          </div>
+          <div class="row">
+            <span id="login-msg" class="small muted">Works with Navidrome and other Subsonic servers. Your password is not stored.</span>
+            <button id="srv-connect" class="primary" type="submit">Connect</button>
+          </div>
+        </form>
+
+        <div id="browser" class="browser" hidden>
+          <div class="row">
+            <input id="srv-search" type="search" placeholder="Search songs, albums, artists" spellcheck="false" />
+            <div class="seg" id="srv-mode">
+              <button data-v="artists" class="on">Artists</button>
+              <button data-v="playlists">Playlists</button>
+            </div>
+          </div>
+          <div class="crumbs-row">
+            <div id="crumbs" class="crumbs"></div>
+            <button id="add-all" class="link" hidden></button>
+          </div>
+          <ul id="srv-list" class="srv-list"></ul>
+          <div class="srv-foot small muted">
+            <span id="srv-who"></span>
+            <button id="srv-out" class="link">Sign out</button>
+          </div>
         </div>
       </div>
 
@@ -75,6 +118,7 @@
         <button id="clear" class="link" hidden>Clear list</button>
       </div>
       <ul id="queue" class="queue"></ul>
+      </div>
 
       <footer class="actions">
         <div id="status" class="status"></div>
@@ -104,5 +148,6 @@
     </section>
   </div>
   <script src="app.js"></script>
+  <script src="server.js"></script>
 </body>
 </html>

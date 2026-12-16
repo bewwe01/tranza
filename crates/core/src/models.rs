@@ -14,7 +14,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 
 const WHISPER_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
-const UVR_URL: &str = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/";
+const UVR_URL: &str =
+    "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelInfo {
@@ -29,10 +30,34 @@ pub struct ModelInfo {
 }
 
 pub const MODELS: &[ModelInfo] = &[
-    ModelInfo { id: "tiny", base_url: WHISPER_URL, file: "ggml-tiny-q5_1.bin", size_mb: 32, description: "Fastest, rough. Only for testing." },
-    ModelInfo { id: "base", base_url: WHISPER_URL, file: "ggml-base-q5_1.bin", size_mb: 60, description: "Fast, weak on Dutch singing." },
-    ModelInfo { id: "small", base_url: WHISPER_URL, file: "ggml-small-q5_1.bin", size_mb: 190, description: "Good balance. Default on phones." },
-    ModelInfo { id: "medium", base_url: WHISPER_URL, file: "ggml-medium-q5_0.bin", size_mb: 540, description: "Accurate, slow on phones." },
+    ModelInfo {
+        id: "tiny",
+        base_url: WHISPER_URL,
+        file: "ggml-tiny-q5_1.bin",
+        size_mb: 32,
+        description: "Fastest, rough. Only for testing.",
+    },
+    ModelInfo {
+        id: "base",
+        base_url: WHISPER_URL,
+        file: "ggml-base-q5_1.bin",
+        size_mb: 60,
+        description: "Fast, weak on Dutch singing.",
+    },
+    ModelInfo {
+        id: "small",
+        base_url: WHISPER_URL,
+        file: "ggml-small-q5_1.bin",
+        size_mb: 190,
+        description: "Good balance. Default on phones.",
+    },
+    ModelInfo {
+        id: "medium",
+        base_url: WHISPER_URL,
+        file: "ggml-medium-q5_0.bin",
+        size_mb: 540,
+        description: "Accurate, slow on phones.",
+    },
     ModelInfo {
         id: "large-v3-turbo",
         base_url: WHISPER_URL,
@@ -80,7 +105,9 @@ impl ModelInfo {
     }
 
     pub fn is_installed(&self, dir: &Path) -> bool {
-        fs::metadata(self.path_in(dir)).map(|m| m.len() > 1_000_000).unwrap_or(false)
+        fs::metadata(self.path_in(dir))
+            .map(|m| m.len() > 1_000_000)
+            .unwrap_or(false)
     }
 }
 
@@ -96,12 +123,18 @@ pub fn default_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TRANZA_MODELS") {
         return PathBuf::from(dir);
     }
-    if let Some(portable) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("models"))) {
+    if let Some(portable) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("models")))
+    {
         if portable.is_dir() {
             return portable;
         }
     }
-    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("Tranza").join("models")
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Tranza")
+        .join("models")
 }
 
 /// Download progress: bytes done and total (if the server said).
@@ -111,7 +144,12 @@ pub type ProgressFn<'a> = dyn FnMut(u64, Option<u64>) + 'a;
 ///
 /// Writes to `<file>.part` first and renames on success, so a cancelled or
 /// broken download never leaves a half-file that looks installed.
-pub fn download(model: &ModelInfo, dir: &Path, cancel: &AtomicBool, progress: &mut ProgressFn) -> Result<PathBuf> {
+pub fn download(
+    model: &ModelInfo,
+    dir: &Path,
+    cancel: &AtomicBool,
+    progress: &mut ProgressFn,
+) -> Result<PathBuf> {
     let dest = model.path_in(dir);
     if model.is_installed(dir) {
         return Ok(dest);
@@ -132,7 +170,8 @@ pub fn download(model: &ModelInfo, dir: &Path, cancel: &AtomicBool, progress: &m
         .and_then(|v| v.parse::<u64>().ok());
 
     let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
-    let mut file = File::create(&part).with_context(|| format!("cannot write {}", part.display()))?;
+    let mut file =
+        File::create(&part).with_context(|| format!("cannot write {}", part.display()))?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     loop {
@@ -141,7 +180,9 @@ pub fn download(model: &ModelInfo, dir: &Path, cancel: &AtomicBool, progress: &m
             let _ = fs::remove_file(&part);
             bail!("download cancelled");
         }
-        let n = reader.read(&mut buf).with_context(|| format!("downloading {}", model.file))?;
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("downloading {}", model.file))?;
         if n == 0 {
             break;
         }
@@ -155,7 +196,10 @@ pub fn download(model: &ModelInfo, dir: &Path, cancel: &AtomicBool, progress: &m
     if let Some(total) = total {
         if done != total {
             let _ = fs::remove_file(&part);
-            bail!("download of {} was cut off ({done} of {total} bytes)", model.file);
+            bail!(
+                "download of {} was cut off ({done} of {total} bytes)",
+                model.file
+            );
         }
     }
     fs::rename(&part, &dest)?;

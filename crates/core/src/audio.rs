@@ -19,7 +19,8 @@ pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
 
 /// File extensions the decoder handles (used by file pickers and batch scans).
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "m4a", "mp4", "aac", "alac", "aif", "aiff", "caf", "mka", "mkv", "webm",
+    "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "m4a", "mp4", "aac", "alac", "aif", "aiff",
+    "caf", "mka", "mkv", "webm",
 ];
 
 /// Symphonia's codecs plus libopus (Symphonia has no Opus decoder of its own).
@@ -62,13 +63,21 @@ pub struct Decoded {
 impl Decoded {
     /// 16 kHz mono for Whisper.
     pub fn whisper_samples(&self) -> Result<Vec<f32>> {
-        let mono: Vec<f32> = self.left.iter().zip(&self.right).map(|(l, r)| (l + r) * 0.5).collect();
+        let mono: Vec<f32> = self
+            .left
+            .iter()
+            .zip(&self.right)
+            .map(|(l, r)| (l + r) * 0.5)
+            .collect();
         resample(&mono, self.sample_rate, WHISPER_SAMPLE_RATE)
     }
 
     /// Both channels at `rate`.
     pub fn stereo_at(&self, rate: u32) -> Result<(Vec<f32>, Vec<f32>)> {
-        Ok((resample(&self.left, self.sample_rate, rate)?, resample(&self.right, self.sample_rate, rate)?))
+        Ok((
+            resample(&self.left, self.sample_rate, rate)?,
+            resample(&self.right, self.sample_rate, rate)?,
+        ))
     }
 
     pub fn duration_secs(&self) -> f64 {
@@ -77,7 +86,11 @@ impl Decoded {
 
     /// Whisper input plus tags.
     pub fn into_audio(self) -> Result<Audio> {
-        Ok(Audio { samples: self.whisper_samples()?, title: self.title, artist: self.artist })
+        Ok(Audio {
+            samples: self.whisper_samples()?,
+            title: self.title,
+            artist: self.artist,
+        })
     }
 }
 
@@ -104,7 +117,12 @@ pub fn decode(path: &Path) -> Result<Decoded> {
     }
 
     let mut probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| anyhow!("{}: not a supported audio file ({e})", path.display()))?;
 
     // Tags can live in the container header (probe metadata) or the stream itself.
@@ -151,7 +169,9 @@ pub fn decode(path: &Path) -> Result<Decoded> {
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break
+            }
             Err(SymphoniaError::ResetRequired) => break,
             Err(e) => return Err(anyhow!("{}: read error: {e}", path.display())),
         };
@@ -182,7 +202,13 @@ pub fn decode(path: &Path) -> Result<Decoded> {
         bail!("{}: no audio decoded", path.display());
     }
 
-    Ok(Decoded { left, right, sample_rate, title, artist })
+    Ok(Decoded {
+        left,
+        right,
+        sample_rate,
+        title,
+        artist,
+    })
 }
 
 /// Tag text without the NUL padding some writers (e.g. WAV INFO chunks) leave.
@@ -247,8 +273,14 @@ mod tests {
         let out = resample(&input, 44_100, 16_000).unwrap();
         assert_eq!(out.len(), 32_000);
         // Count zero crossings: a 440 Hz tone has ~880 per second.
-        let crossings = out.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
-        assert!((1700..=1820).contains(&crossings), "crossings = {crossings}");
+        let crossings = out
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
+        assert!(
+            (1700..=1820).contains(&crossings),
+            "crossings = {crossings}"
+        );
     }
 
     #[test]

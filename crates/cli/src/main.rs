@@ -13,7 +13,11 @@ use tranza_core::transcribe::{Options, Transcriber};
 use tranza_core::{audio, cleanup, models, Language};
 
 #[derive(Parser)]
-#[command(name = "tranza", version, about = "Transcribe song lyrics from audio files (English, Dutch and more)")]
+#[command(
+    name = "tranza",
+    version,
+    about = "Transcribe song lyrics from audio files (English, Dutch and more)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -53,7 +57,7 @@ struct TranscribeArgs {
     /// Model id from `tranza models list`, or a path to a ggml .bin file.
     #[arg(short, long, default_value = models::DEFAULT_DESKTOP)]
     model: String,
-    /// auto, en, nl, or any Whisper language code.
+    /// auto, en, nl, mixed (Dutch + English in one song), or any Whisper language code.
     #[arg(short, long, default_value = "auto")]
     language: Language,
     #[arg(short, long, value_enum, default_value = "txt")]
@@ -93,9 +97,14 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Models { action: ModelAction::List } => list_models(),
-        Command::Models { action: ModelAction::Download { id } } => {
-            let model = models::find(&id).with_context(|| format!("unknown model '{id}'; see `tranza models list`"))?;
+        Command::Models {
+            action: ModelAction::List,
+        } => list_models(),
+        Command::Models {
+            action: ModelAction::Download { id },
+        } => {
+            let model = models::find(&id)
+                .with_context(|| format!("unknown model '{id}'; see `tranza models list`"))?;
             download(model).map(|_| ())
         }
         Command::Transcribe(args) => transcribe(args),
@@ -106,8 +115,15 @@ fn list_models() -> Result<()> {
     let dir = models::default_dir();
     println!("Models folder: {}\n", dir.display());
     for m in models::MODELS {
-        let mark = if m.is_installed(&dir) { "installed" } else { "" };
-        println!("  {:<18} {:>5} MB  {:<10} {}", m.id, m.size_mb, mark, m.description);
+        let mark = if m.is_installed(&dir) {
+            "installed"
+        } else {
+            ""
+        };
+        println!(
+            "  {:<18} {:>5} MB  {:<10} {}",
+            m.id, m.size_mb, mark, m.description
+        );
     }
     Ok(())
 }
@@ -117,9 +133,15 @@ fn download(model: &models::ModelInfo) -> Result<PathBuf> {
     if model.is_installed(&dir) {
         return Ok(model.path_in(&dir));
     }
-    eprintln!("Downloading {} (~{} MB) to {}", model.file, model.size_mb, dir.display());
+    eprintln!(
+        "Downloading {} (~{} MB) to {}",
+        model.file,
+        model.size_mb,
+        dir.display()
+    );
     let bar = ProgressBar::new(0).with_style(
-        ProgressStyle::with_template("{bar:40} {bytes}/{total_bytes} {bytes_per_sec} eta {eta}").unwrap(),
+        ProgressStyle::with_template("{bar:40} {bytes}/{total_bytes} {bytes_per_sec} eta {eta}")
+            .unwrap(),
     );
     let cancel = AtomicBool::new(false);
     let path = models::download(model, &dir, &cancel, &mut |done, total| {
@@ -137,7 +159,8 @@ fn resolve_model(spec: &str) -> Result<PathBuf> {
     if as_path.is_file() {
         return Ok(as_path.to_path_buf());
     }
-    let model = models::find(spec).with_context(|| format!("unknown model '{spec}'; see `tranza models list`"))?;
+    let model = models::find(spec)
+        .with_context(|| format!("unknown model '{spec}'; see `tranza models list`"))?;
     download(model)
 }
 
@@ -156,7 +179,10 @@ fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
     entries.sort();
     for path in entries {
         if path.is_dir() {
@@ -189,14 +215,28 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
 
     let mut failures = 0;
     for (i, file) in files.iter().enumerate() {
-        let prefix = format!("[{}/{}] {}", i + 1, files.len(), file.file_name().unwrap_or_default().to_string_lossy());
-        let targets: Vec<(Format, PathBuf)> =
-            formats.iter().map(|&f| (f, export::output_path(file, args.out_dir.as_deref(), f))).collect();
+        let prefix = format!(
+            "[{}/{}] {}",
+            i + 1,
+            files.len(),
+            file.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let targets: Vec<(Format, PathBuf)> = formats
+            .iter()
+            .map(|&f| (f, export::output_path(file, args.out_dir.as_deref(), f)))
+            .collect();
         if !args.overwrite && targets.iter().all(|(_, p)| p.exists()) {
             eprintln!("{prefix}: already done, skipping (use --overwrite)");
             continue;
         }
-        if let Err(e) = transcribe_one(&transcriber, separator.as_ref(), file, &targets, &args, &prefix) {
+        if let Err(e) = transcribe_one(
+            &transcriber,
+            separator.as_ref(),
+            file,
+            &targets,
+            &args,
+            &prefix,
+        ) {
             eprintln!("{prefix}: {e:#}");
             failures += 1;
         }
@@ -228,15 +268,21 @@ fn load_separator(_: &TranscribeArgs) -> Result<Option<Separator>> {
 }
 
 /// Whisper input for one song: isolated vocals if a separator is loaded.
-fn whisper_input(separator: Option<&Separator>, song: &audio::Decoded, prefix: &str) -> Result<Vec<f32>> {
+fn whisper_input(
+    separator: Option<&Separator>,
+    song: &audio::Decoded,
+    prefix: &str,
+) -> Result<Vec<f32>> {
     match separator {
         #[cfg(feature = "separation")]
         Some(sep) => {
-            let bar = ProgressBar::new(100)
-                .with_style(ProgressStyle::with_template("{msg} isolating vocals {bar:30} {pos}%").unwrap());
+            let bar = ProgressBar::new(100).with_style(
+                ProgressStyle::with_template("{msg} isolating vocals {bar:30} {pos}%").unwrap(),
+            );
             bar.set_message(prefix.to_string());
             let never = AtomicBool::new(false);
-            let samples = sep.vocals_for_whisper(song, &never, &mut |p| bar.set_position((p * 100.0) as u64))?;
+            let samples = sep
+                .vocals_for_whisper(song, &never, &mut |p| bar.set_position((p * 100.0) as u64))?;
             bar.finish_and_clear();
             Ok(samples)
         }
@@ -258,7 +304,8 @@ fn transcribe_one(
     let song = audio::decode(file)?;
     let samples = whisper_input(separator, &song, prefix)?;
 
-    let bar = ProgressBar::new(100).with_style(ProgressStyle::with_template("{msg} {bar:30} {pos}%").unwrap());
+    let bar = ProgressBar::new(100)
+        .with_style(ProgressStyle::with_template("{msg} {bar:30} {pos}%").unwrap());
     bar.set_message(prefix.to_string());
     let progress_bar = bar.clone();
     let opts = Options {
@@ -266,17 +313,25 @@ fn transcribe_one(
         threads: args.threads,
         beam_size: args.beam,
         lyrics_prompt: args.prompt,
-        progress: Some(Arc::new(move |p| progress_bar.set_position(p.clamp(0, 100) as u64))),
+        progress: Some(Arc::new(move |p| {
+            progress_bar.set_position(p.clamp(0, 100) as u64)
+        })),
         ..Options::default()
     };
     let transcript = transcriber.transcribe(&samples, &opts)?;
     bar.finish_and_clear();
 
     let lines = cleanup::tidy(&transcript);
-    let info = SongInfo { title: song.title.clone(), artist: song.artist.clone() };
+    let info = SongInfo {
+        title: song.title.clone(),
+        artist: song.artist.clone(),
+    };
     for (format, path) in targets {
-        std::fs::write(path, export::render(&lines, *format, &info, &transcript.language))
-            .with_context(|| format!("cannot write {}", path.display()))?;
+        std::fs::write(
+            path,
+            export::render(&lines, *format, &info, &transcript.language),
+        )
+        .with_context(|| format!("cannot write {}", path.display()))?;
     }
     eprintln!(
         "{prefix}: {} lines, language {}, {:.0}s audio in {:.1}s → {}",

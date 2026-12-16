@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tranza_core::export::{self, Format, SongInfo};
+use tranza_core::subsonic::{self, Credentials, Server, Song};
 use tranza_core::transcribe::{Options, Transcriber};
 use tranza_core::{audio, cleanup, models, Language};
 
@@ -28,18 +29,26 @@ pub struct Settings {
     pub overwrite: bool,
     /// Separate vocals from the music before transcribing.
     pub isolate: bool,
+    /// Navidrome/Subsonic sign-in (salted token, never the password).
+    pub server: Option<Credentials>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            model: if cfg!(mobile) { models::DEFAULT_MOBILE } else { models::DEFAULT_DESKTOP }.to_string(),
+            model: if cfg!(mobile) {
+                models::DEFAULT_MOBILE
+            } else {
+                models::DEFAULT_DESKTOP
+            }
+            .to_string(),
             language: "auto".into(),
             format: "txt".into(),
             out_dir: None,
             overwrite: true,
             // Slow on phones without a fast NPU; the user can still turn it on.
             isolate: cfg!(feature = "separation") && !cfg!(mobile),
+            server: None,
         }
     }
 }
@@ -55,7 +64,10 @@ impl Settings {
 }
 
 fn settings_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|d| d.join("settings.json"))
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|d| d.join("settings.json"))
 }
 
 fn load_settings(app: &AppHandle) -> Settings {
@@ -88,7 +100,10 @@ pub struct AppState {
 
 fn models_dir(app: &AppHandle) -> PathBuf {
     if cfg!(mobile) {
-        app.path().app_data_dir().map(|d| d.join("models")).unwrap_or_else(|_| models::default_dir())
+        app.path()
+            .app_data_dir()
+            .map(|d| d.join("models"))
+            .unwrap_or_else(|_| models::default_dir())
     } else {
         models::default_dir()
     }
@@ -114,12 +129,14 @@ struct Snapshot {
     extensions: &'static [&'static str],
     /// Whether this build includes vocal isolation.
     can_isolate: bool,
+    /// Where lyrics of server songs go when no folder is chosen.
+    server_out_dir: String,
 }
 
 #[derive(Serialize, Clone, Default)]
 struct JobEvent {
     index: usize,
-    /// queued | loading | decoding | isolating | transcribing | done | skipped | error | cancelled
+    /// queued | loading | downloading | decoding | isolating | transcribing | done | skipped | error | cancelled
     stage: &'static str,
     progress: i32,
     message: Option<String>,
@@ -149,13 +166,19 @@ fn get_state(state: State<AppState>) -> Snapshot {
         settings,
         extensions: audio::SUPPORTED_EXTENSIONS,
         can_isolate: cfg!(feature = "separation"),
+        server_out_dir: server_out_dir(None).display().to_string(),
     }
 }
 
 fn model_views(dir: &Path) -> Vec<ModelView> {
     models::MODELS
         .iter()
-        .map(|m| ModelView { id: m.id, size_mb: m.size_mb, description: m.description, installed: m.is_installed(dir) })
+        .map(|m| ModelView {
+            id: m.id,
+            size_mb: m.size_mb,
+            description: m.description,
+            installed: m.is_installed(dir),
+        })
         .collect()
 }
 
@@ -166,7 +189,8 @@ fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> 
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap())
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -186,7 +210,9 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
         if depth > 8 {
             return;
         }
-        let Ok(rd) = std::fs::read_dir(path) else { return };
+        let Ok(rd) = std::fs::read_dir(path) else {
+            return;
+        };
         let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         entries.sort();
         for e in entries {
@@ -200,7 +226,12 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 /// Audio files passed on the command line ("Open with → Tranza", or dropped on the exe).
 #[tauri::command]
 fn initial_files() -> Vec<String> {
-    expand_paths(std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect())
+    expand_paths(
+        std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with('-'))
+            .collect(),
+    )
 }
 
 #[tauri::command]
@@ -232,9 +263,147 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
     result
 }
 
-/// Start transcribing `files`; progress arrives as `job` events, then `batch-done`.
+/// One entry of the queue: a local file or a song on the server.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Item {
+    File { path: String },
+    Server { song: Song },
+}
+
+/// Lyrics of server songs: the chosen folder, else Documents/Tranza Lyrics.
+fn server_out_dir(chosen: Option<&Path>) -> PathBuf {
+    if let Some(dir) = chosen {
+        return dir.to_path_buf();
+    }
+    dirs::document_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Tranza Lyrics")
+}
+
+// --- Navidrome / Subsonic ---------------------------------------------------
+
+#[derive(Serialize)]
+struct ServerStatus {
+    url: String,
+    user: String,
+    kind: Option<String>,
+    version: Option<String>,
+}
+
+fn current_server(state: &AppState) -> Result<Server, String> {
+    state
+        .settings
+        .lock()
+        .unwrap()
+        .server
+        .clone()
+        .map(Server::from_credentials)
+        .ok_or_else(|| "Not signed in to a server".to_string())
+}
+
+/// Run blocking network work off the UI thread.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
-fn transcribe(app: AppHandle, state: State<AppState>, files: Vec<String>) -> Result<(), String> {
+fn server_status(state: State<AppState>) -> Option<ServerStatus> {
+    let s = state.settings.lock().unwrap();
+    s.server.as_ref().map(|c| ServerStatus {
+        url: c.url.clone(),
+        user: c.user.clone(),
+        kind: None,
+        version: None,
+    })
+}
+
+#[tauri::command]
+async fn server_connect(
+    app: AppHandle,
+    url: String,
+    user: String,
+    password: String,
+) -> Result<ServerStatus, String> {
+    let (server, info) = blocking(move || Server::connect(&url, &user, &password)).await?;
+    let creds = server.credentials().clone();
+    let state = app.state::<AppState>();
+    let mut settings = state.settings.lock().unwrap().clone();
+    settings.server = Some(creds.clone());
+    save_settings(app.clone(), state.clone(), settings)?;
+    Ok(ServerStatus {
+        url: creds.url,
+        user: creds.user,
+        kind: Some(info.kind),
+        version: info.version,
+    })
+}
+
+#[tauri::command]
+fn server_disconnect(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    let mut settings = state.settings.lock().unwrap().clone();
+    settings.server = None;
+    save_settings(app, state, settings)
+}
+
+#[tauri::command]
+async fn server_artists(state: State<'_, AppState>) -> Result<Vec<subsonic::Artist>, String> {
+    let server = current_server(&state)?;
+    blocking(move || server.artists()).await
+}
+
+#[tauri::command]
+async fn server_albums(
+    state: State<'_, AppState>,
+    artist: String,
+) -> Result<Vec<subsonic::Album>, String> {
+    let server = current_server(&state)?;
+    blocking(move || server.artist_albums(&artist)).await
+}
+
+#[tauri::command]
+async fn server_album_songs(
+    state: State<'_, AppState>,
+    album: String,
+) -> Result<Vec<Song>, String> {
+    let server = current_server(&state)?;
+    blocking(move || server.album_songs(&album)).await
+}
+
+#[tauri::command]
+async fn server_playlists(state: State<'_, AppState>) -> Result<Vec<subsonic::Playlist>, String> {
+    let server = current_server(&state)?;
+    blocking(move || server.playlists()).await
+}
+
+#[tauri::command]
+async fn server_playlist_songs(
+    state: State<'_, AppState>,
+    playlist: String,
+) -> Result<Vec<Song>, String> {
+    let server = current_server(&state)?;
+    blocking(move || server.playlist_songs(&playlist)).await
+}
+
+#[tauri::command]
+async fn server_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<subsonic::SearchResult, String> {
+    let server = current_server(&state)?;
+    blocking(move || server.search(&query)).await
+}
+
+/// Start transcribing `items`; progress arrives as `job` events, then `batch-done`.
+#[tauri::command]
+fn transcribe(app: AppHandle, state: State<AppState>, items: Vec<Item>) -> Result<(), String> {
+    let files = items;
     if files.is_empty() {
         return Err("No files selected".into());
     }
@@ -262,17 +431,33 @@ fn ensure_model(app: &AppHandle, state: &AppState, id: &str) -> anyhow::Result<P
         return Ok(model.path_in(&state.models_dir));
     }
     let mut last_emit = Instant::now();
-    let path = models::download(model, &state.models_dir, &state.cancel, &mut |done, total| {
-        if last_emit.elapsed().as_millis() >= 150 || Some(done) == total {
-            last_emit = Instant::now();
-            let _ = app.emit("download", DownloadEvent { model: model.id.into(), done, total });
-        }
-    })?;
+    let path = models::download(
+        model,
+        &state.models_dir,
+        &state.cancel,
+        &mut |done, total| {
+            if last_emit.elapsed().as_millis() >= 150 || Some(done) == total {
+                last_emit = Instant::now();
+                let _ = app.emit(
+                    "download",
+                    DownloadEvent {
+                        model: model.id.into(),
+                        done,
+                        total,
+                    },
+                );
+            }
+        },
+    )?;
     let _ = app.emit("models-changed", model_views(&state.models_dir));
     Ok(path)
 }
 
-fn engine_for(app: &AppHandle, state: &AppState, model_id: &str) -> anyhow::Result<Arc<Transcriber>> {
+fn engine_for(
+    app: &AppHandle,
+    state: &AppState,
+    model_id: &str,
+) -> anyhow::Result<Arc<Transcriber>> {
     let path = ensure_model(app, state, model_id)?;
     let mut engine = state.engine.lock().unwrap();
     if let Some(e) = engine.as_ref() {
@@ -283,7 +468,10 @@ fn engine_for(app: &AppHandle, state: &AppState, model_id: &str) -> anyhow::Resu
     // Free the old model before loading the next one; large ones are ~1 GB in memory.
     *engine = None;
     let transcriber = Arc::new(Transcriber::load(&path, cfg!(feature = "vulkan"))?);
-    *engine = Some(Engine { model_path: path, transcriber: transcriber.clone() });
+    *engine = Some(Engine {
+        model_path: path,
+        transcriber: transcriber.clone(),
+    });
     Ok(transcriber)
 }
 
@@ -315,7 +503,15 @@ fn whisper_input(
             let pct = (p * 100.0) as i32;
             if pct != last {
                 last = pct;
-                let _ = app.emit("job", JobEvent { index, stage: "isolating", progress: pct, ..Default::default() });
+                let _ = app.emit(
+                    "job",
+                    JobEvent {
+                        index,
+                        stage: "isolating",
+                        progress: pct,
+                        ..Default::default()
+                    },
+                );
             }
         });
     }
@@ -323,19 +519,29 @@ fn whisper_input(
     song.whisper_samples()
 }
 
-fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[String]) {
+fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[Item]) {
     let emit = |ev: JobEvent| {
         let _ = app.emit("job", ev);
     };
     let cancelled = || state.cancel.load(Ordering::Relaxed);
 
-    emit(JobEvent { index: 0, stage: "loading", message: Some("Loading model…".into()), ..Default::default() });
+    emit(JobEvent {
+        index: 0,
+        stage: "loading",
+        message: Some("Loading model…".into()),
+        ..Default::default()
+    });
     let transcriber = match engine_for(app, state, &settings.model) {
         Ok(t) => t,
         Err(e) => {
             let stage = if cancelled() { "cancelled" } else { "error" };
             for index in 0..files.len() {
-                emit(JobEvent { index, stage, message: Some(format!("{e:#}")), ..Default::default() });
+                emit(JobEvent {
+                    index,
+                    stage,
+                    message: Some(format!("{e:#}")),
+                    ..Default::default()
+                });
             }
             return;
         }
@@ -345,14 +551,39 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[St
     let formats = settings.formats();
     let out_dir = settings.out_dir.as_ref().map(PathBuf::from);
 
-    for (index, file) in files.iter().enumerate() {
+    let download_dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("tranza"))
+        .join("downloads");
+
+    for (index, item) in files.iter().enumerate() {
         if cancelled() {
-            emit(JobEvent { index, stage: "cancelled", ..Default::default() });
+            emit(JobEvent {
+                index,
+                stage: "cancelled",
+                ..Default::default()
+            });
             continue;
         }
-        let path = Path::new(file);
-        let targets: Vec<(Format, PathBuf)> =
-            formats.iter().map(|&f| (f, export::output_path(path, out_dir.as_deref(), f))).collect();
+        let targets: Vec<(Format, PathBuf)> = match item {
+            Item::File { path } => formats
+                .iter()
+                .map(|&f| {
+                    (
+                        f,
+                        export::output_path(Path::new(path), out_dir.as_deref(), f),
+                    )
+                })
+                .collect(),
+            Item::Server { song } => {
+                let dir = server_out_dir(out_dir.as_deref());
+                formats
+                    .iter()
+                    .map(|&f| (f, dir.join(song.file_stem()).with_extension(f.extension())))
+                    .collect()
+            }
+        };
         if !settings.overwrite && targets.iter().all(|(_, p)| p.exists()) {
             let lyrics = std::fs::read_to_string(&targets[0].1).ok();
             emit(JobEvent {
@@ -361,36 +592,97 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[St
                 progress: 100,
                 message: Some("Lyrics file already exists".into()),
                 lyrics,
-                outputs: targets.iter().map(|(_, p)| p.display().to_string()).collect(),
+                outputs: targets
+                    .iter()
+                    .map(|(_, p)| p.display().to_string())
+                    .collect(),
                 ..Default::default()
             });
             continue;
         }
 
         let started = Instant::now();
-        emit(JobEvent { index, stage: "decoding", ..Default::default() });
+        // Server songs are downloaded to the cache and removed afterwards.
+        let mut temp_file: Option<PathBuf> = None;
         let result = (|| -> anyhow::Result<JobEvent> {
-            let song = audio::decode(path)?;
+            let (path, tags) = match item {
+                Item::File { path } => (PathBuf::from(path), None),
+                Item::Server { song } => {
+                    let creds = settings
+                        .server
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("Not signed in to a server"))?;
+                    let server = Server::from_credentials(creds);
+                    let mut last = -1;
+                    let downloaded = server.download(
+                        song,
+                        &download_dir,
+                        &state.cancel,
+                        &mut |done, total| {
+                            let pct = total.map(|t| (done * 100 / t.max(1)) as i32).unwrap_or(0);
+                            if pct != last {
+                                last = pct;
+                                emit(JobEvent {
+                                    index,
+                                    stage: "downloading",
+                                    progress: pct,
+                                    ..Default::default()
+                                });
+                            }
+                        },
+                    )?;
+                    temp_file = Some(downloaded.clone());
+                    let tags = SongInfo {
+                        title: Some(song.title.clone()),
+                        artist: Some(song.artist.clone()),
+                    };
+                    (downloaded, Some(tags))
+                }
+            };
+            emit(JobEvent {
+                index,
+                stage: "decoding",
+                ..Default::default()
+            });
+            let song = audio::decode(&path)?;
             let samples = whisper_input(app, state, settings, &song, index)?;
-            emit(JobEvent { index, stage: "transcribing", ..Default::default() });
+            emit(JobEvent {
+                index,
+                stage: "transcribing",
+                ..Default::default()
+            });
             let app2 = app.clone();
             let opts = Options {
                 language: language.clone(),
                 beam_size: if cfg!(mobile) { 1 } else { 5 },
                 cancel: state.cancel.clone(),
                 progress: Some(Arc::new(move |p| {
-                    let _ = app2.emit("job", JobEvent { index, stage: "transcribing", progress: p, ..Default::default() });
+                    let _ = app2.emit(
+                        "job",
+                        JobEvent {
+                            index,
+                            stage: "transcribing",
+                            progress: p,
+                            ..Default::default()
+                        },
+                    );
                 })),
                 ..Options::default()
             };
             let transcript = transcriber.transcribe(&samples, &opts)?;
             let lines = cleanup::tidy(&transcript);
-            let info = SongInfo { title: song.title.clone(), artist: song.artist.clone() };
+            let info = tags.unwrap_or(SongInfo {
+                title: song.title.clone(),
+                artist: song.artist.clone(),
+            });
             for (format, out) in &targets {
                 if let Some(dir) = out.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                std::fs::write(out, export::render(&lines, *format, &info, &transcript.language))?;
+                std::fs::write(
+                    out,
+                    export::render(&lines, *format, &info, &transcript.language),
+                )?;
             }
             Ok(JobEvent {
                 index,
@@ -398,16 +690,31 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[St
                 progress: 100,
                 lyrics: Some(export::to_txt(&lines)),
                 language: Some(transcript.language),
-                outputs: targets.iter().map(|(_, p)| p.display().to_string()).collect(),
+                outputs: targets
+                    .iter()
+                    .map(|(_, p)| p.display().to_string())
+                    .collect(),
                 message: lines.is_empty().then(|| "No vocals recognised".to_string()),
                 seconds: Some(started.elapsed().as_secs_f64()),
             })
         })();
 
+        if let Some(tmp) = temp_file {
+            let _ = std::fs::remove_file(tmp);
+        }
         match result {
             Ok(ev) => emit(ev),
-            Err(_) if cancelled() => emit(JobEvent { index, stage: "cancelled", ..Default::default() }),
-            Err(e) => emit(JobEvent { index, stage: "error", message: Some(format!("{e:#}")), ..Default::default() }),
+            Err(_) if cancelled() => emit(JobEvent {
+                index,
+                stage: "cancelled",
+                ..Default::default()
+            }),
+            Err(e) => emit(JobEvent {
+                index,
+                stage: "error",
+                message: Some(format!("{e:#}")),
+                ..Default::default()
+            }),
         }
     }
 }
@@ -438,6 +745,15 @@ pub fn run() {
             expand_paths,
             initial_files,
             cancel,
+            server_status,
+            server_connect,
+            server_disconnect,
+            server_artists,
+            server_albums,
+            server_album_songs,
+            server_playlists,
+            server_playlist_songs,
+            server_search,
             reveal,
             download_model,
             transcribe

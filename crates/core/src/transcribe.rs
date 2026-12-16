@@ -5,15 +5,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 
 use anyhow::{anyhow, bail, Result};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 use crate::audio::WHISPER_SAMPLE_RATE;
+use crate::mixed::{self, Scored};
 use crate::{Language, Segment, Transcript};
 
 /// Languages auto-detect prefers. Dutch singing is often mistaken for
 /// Afrikaans or German, and English with an accent for many things, so a
 /// language outside this list must win clearly before it is used.
 pub const PREFERRED_LANGUAGES: &[&str] = &["en", "nl"];
+
+/// The two passes of [`Language::Mixed`]; ties go to the first.
+pub const MIXED_LANGUAGES: [&str; 2] = ["nl", "en"];
 
 #[derive(Clone)]
 pub struct Options {
@@ -49,7 +55,10 @@ impl Options {
         if self.threads > 0 {
             return self.threads;
         }
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
     }
 }
 
@@ -68,11 +77,16 @@ impl Transcriber {
         }
         let mut params = WhisperContextParameters::default();
         params.use_gpu = use_gpu;
-        let path = model_path.to_str().ok_or_else(|| anyhow!("model path is not valid UTF-8"))?;
+        let path = model_path
+            .to_str()
+            .ok_or_else(|| anyhow!("model path is not valid UTF-8"))?;
         let ctx = WhisperContext::new_with_params(path, params)
             .map_err(|e| anyhow!("cannot load model {}: {e}", model_path.display()))?;
         if !ctx.is_multilingual() {
-            bail!("{} is an English-only model; use a multilingual one for Dutch", model_path.display());
+            bail!(
+                "{} is an English-only model; use a multilingual one for Dutch",
+                model_path.display()
+            );
         }
         Ok(Transcriber { ctx })
     }
@@ -83,24 +97,81 @@ impl Transcriber {
             bail!("audio is too short to transcribe");
         }
         let threads = opts.thread_count();
-        let mut state = self.ctx.create_state().map_err(|e| anyhow!("whisper state: {e}"))?;
+        let mut state = self
+            .ctx
+            .create_state()
+            .map_err(|e| anyhow!("whisper state: {e}"))?;
 
-        let language = match opts.language.code() {
-            Some(code) => code.to_string(),
-            None => detect_language(&mut state, samples, threads)?,
+        let language = match &opts.language {
+            Language::Mixed => return self.transcribe_mixed(&mut state, samples, opts),
+            Language::Auto => detect_language(&mut state, samples, threads)?,
+            other => other.code().unwrap_or("en").to_string(),
         };
         if opts.cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
+        let scored = self.run_pass(&mut state, samples, &language, opts, (0, 100))?;
+        if let Some(p) = &opts.progress {
+            p(100);
+        }
+        Ok(Transcript {
+            language,
+            segments: scored.into_iter().map(|s| s.segment).collect(),
+        })
+    }
 
+    /// Dutch and English passes, merged line by line (see [`crate::mixed`]).
+    fn transcribe_mixed(
+        &self,
+        state: &mut WhisperState,
+        samples: &[f32],
+        opts: &Options,
+    ) -> Result<Transcript> {
+        let [first, second] = MIXED_LANGUAGES;
+        let a = self.run_pass(state, samples, first, opts, (0, 50))?;
+        let b = self.run_pass(state, samples, second, opts, (50, 100))?;
+        let (segments, report) = mixed::merge(&mixed::drop_junk(a), &mixed::drop_junk(b));
+        if std::env::var_os("TRANZA_DEBUG_MIXED").is_some() {
+            eprintln!(
+                "mixed: {} groups {first}, {} groups {second}",
+                report.groups_a, report.groups_b
+            );
+            for line in &report.decisions {
+                eprintln!("  {line}");
+            }
+        }
+        let language = match (report.groups_a, report.groups_b) {
+            (_, 0) => first.to_string(),
+            (0, _) => second.to_string(),
+            (x, y) if x >= y => format!("{first}+{second}"),
+            _ => format!("{second}+{first}"),
+        };
+        if let Some(p) = &opts.progress {
+            p(100);
+        }
+        Ok(Transcript { language, segments })
+    }
+
+    /// One whisper.cpp run in `language`. Progress is mapped into `range` (percent).
+    fn run_pass(
+        &self,
+        state: &mut WhisperState,
+        samples: &[f32],
+        language: &str,
+        opts: &Options,
+        range: (i32, i32),
+    ) -> Result<Vec<Scored>> {
         let strategy = if opts.beam_size > 1 {
-            SamplingStrategy::BeamSearch { beam_size: opts.beam_size as i32, patience: -1.0 }
+            SamplingStrategy::BeamSearch {
+                beam_size: opts.beam_size as i32,
+                patience: -1.0,
+            }
         } else {
             SamplingStrategy::Greedy { best_of: 2 }
         };
         let mut params = FullParams::new(strategy);
-        params.set_n_threads(threads as i32);
-        params.set_language(Some(&language));
+        params.set_n_threads(opts.thread_count() as i32);
+        params.set_language(Some(language));
         params.set_translate(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -111,7 +182,7 @@ impl Transcriber {
         params.set_suppress_blank(true);
         params.set_suppress_nst(true);
         if opts.lyrics_prompt {
-            params.set_initial_prompt(Language::lyrics_prompt(&language));
+            params.set_initial_prompt(Language::lyrics_prompt(language));
         }
 
         // Not `set_abort_callback_safe`: in whisper-rs 0.16 it boxes the closure
@@ -123,7 +194,10 @@ impl Transcriber {
             params.set_abort_callback_user_data(Arc::as_ptr(&opts.cancel) as *mut std::ffi::c_void);
         }
         if let Some(progress) = opts.progress.clone() {
-            params.set_progress_callback_safe(move |p: i32| progress(p));
+            let (lo, hi) = range;
+            params.set_progress_callback_safe(move |p: i32| {
+                progress(lo + p.clamp(0, 100) * (hi - lo) / 100)
+            });
         }
 
         let result = state.full(params, samples);
@@ -132,21 +206,40 @@ impl Transcriber {
         }
         result.map_err(|e| anyhow!("transcription failed: {e}"))?;
 
-        let mut segments = Vec::new();
+        // Ids at or above end-of-text are special and timestamp tokens.
+        let eot = self.ctx.token_eot();
+        let mut out = Vec::new();
         for i in 0..state.full_n_segments() {
-            let Some(seg) = state.get_segment(i) else { continue };
-            let text = seg.to_str_lossy().map(|s| s.into_owned()).unwrap_or_default();
+            let Some(seg) = state.get_segment(i) else {
+                continue;
+            };
+            let text = seg
+                .to_str_lossy()
+                .map(|s| s.into_owned())
+                .unwrap_or_default();
+            let (mut logp_sum, mut tokens) = (0.0f32, 0u32);
+            for t in 0..seg.n_tokens() {
+                let Some(tok) = seg.get_token(t) else {
+                    continue;
+                };
+                if tok.token_id() >= eot {
+                    continue;
+                }
+                logp_sum += tok.token_probability().max(1e-6).ln();
+                tokens += 1;
+            }
             // whisper.cpp timestamps are in centiseconds.
-            segments.push(Segment {
-                start_ms: seg.start_timestamp().max(0) as u64 * 10,
-                end_ms: seg.end_timestamp().max(0) as u64 * 10,
-                text,
+            out.push(Scored {
+                segment: Segment {
+                    start_ms: seg.start_timestamp().max(0) as u64 * 10,
+                    end_ms: seg.end_timestamp().max(0) as u64 * 10,
+                    text,
+                },
+                logp_sum,
+                tokens,
             });
         }
-        if let Some(p) = &opts.progress {
-            p(100);
-        }
-        Ok(Transcript { language, segments })
+        Ok(out)
     }
 }
 
@@ -166,15 +259,21 @@ fn detect_language(state: &mut WhisperState, samples: &[f32], threads: usize) ->
     let mut probs_sum: Vec<f32> = Vec::new();
     for start in loudest_windows(samples, window, 2) {
         let end = (start + window).min(samples.len());
-        state.pcm_to_mel(&samples[start..end], threads).map_err(|e| anyhow!("language detection: {e}"))?;
-        let (_, probs) = state.lang_detect(0, threads).map_err(|e| anyhow!("language detection: {e}"))?;
+        state
+            .pcm_to_mel(&samples[start..end], threads)
+            .map_err(|e| anyhow!("language detection: {e}"))?;
+        let (_, probs) = state
+            .lang_detect(0, threads)
+            .map_err(|e| anyhow!("language detection: {e}"))?;
         if probs_sum.is_empty() {
             probs_sum = probs;
         } else {
             probs_sum.iter_mut().zip(probs).for_each(|(a, b)| *a += b);
         }
     }
-    Ok(pick_language(&probs_sum, |id| whisper_rs::get_lang_str(id).map(str::to_string)))
+    Ok(pick_language(&probs_sum, |id| {
+        whisper_rs::get_lang_str(id).map(str::to_string)
+    }))
 }
 
 /// Choose from summed language probabilities (indexed by Whisper language id).
@@ -182,11 +281,15 @@ fn pick_language(probs: &[f32], name: impl Fn(i32) -> Option<String>) -> String 
     let mut best_any: Option<(String, f32)> = None;
     let mut best_pref: Option<(String, f32)> = None;
     for (id, &p) in probs.iter().enumerate() {
-        let Some(code) = name(id as i32) else { continue };
+        let Some(code) = name(id as i32) else {
+            continue;
+        };
         if best_any.as_ref().map_or(true, |(_, b)| p > *b) {
             best_any = Some((code.clone(), p));
         }
-        if PREFERRED_LANGUAGES.contains(&code.as_str()) && best_pref.as_ref().map_or(true, |(_, b)| p > *b) {
+        if PREFERRED_LANGUAGES.contains(&code.as_str())
+            && best_pref.as_ref().map_or(true, |(_, b)| p > *b)
+        {
             best_pref = Some((code, p));
         }
     }
@@ -212,7 +315,10 @@ fn loudest_windows(samples: &[f32], window: usize, count: usize) -> Vec<usize> {
     let mut candidates: Vec<(usize, f32)> = (0..=samples.len() - window)
         .step_by(step)
         .map(|start| {
-            let energy = samples[start..start + window].iter().map(|s| s * s).sum::<f32>();
+            let energy = samples[start..start + window]
+                .iter()
+                .map(|s| s * s)
+                .sum::<f32>();
             (start, energy)
         })
         .collect();
@@ -235,7 +341,9 @@ mod tests {
     use super::*;
 
     fn names(id: i32) -> Option<String> {
-        ["en", "de", "nl", "af"].get(id as usize).map(|s| s.to_string())
+        ["en", "de", "nl", "af"]
+            .get(id as usize)
+            .map(|s| s.to_string())
     }
 
     #[test]

@@ -58,14 +58,23 @@ impl Separator {
         let threads = if threads > 0 {
             threads
         } else {
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
         };
-        let env = ort::init().with_name("tranza").build().map_err(|e| anyhow!("ONNX Runtime: {e}"))?;
+        let env = ort::init()
+            .with_name("tranza")
+            .build()
+            .map_err(|e| anyhow!("ONNX Runtime: {e}"))?;
         let session = Session::builder(&env)
             .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
             .and_then(|mut b| b.commit_from_file(model_path))
             .map_err(|e| anyhow!("cannot load {}: {e}", model_path.display()))?;
-        Ok(Separator { session: Mutex::new(session), tf: Transforms::new() })
+        Ok(Separator {
+            session: Mutex::new(session),
+            tf: Transforms::new(),
+        })
     }
 
     /// Isolate the vocals of a decoded song and return them as Whisper input
@@ -113,15 +122,21 @@ impl Separator {
                 bail!("cancelled");
             }
             let start = c * GEN;
-            self.tf.spectrum_into(&pl[start..start + CHUNK], &mut input[..2 * DIM_F * DIM_T]);
-            self.tf.spectrum_into(&pr[start..start + CHUNK], &mut input[2 * DIM_F * DIM_T..]);
+            self.tf
+                .spectrum_into(&pl[start..start + CHUNK], &mut input[..2 * DIM_F * DIM_T]);
+            self.tf
+                .spectrum_into(&pr[start..start + CHUNK], &mut input[2 * DIM_F * DIM_T..]);
 
             let output = {
                 let mut session = self.session.lock().unwrap();
                 let tensor = TensorRef::from_array_view(([1usize, 4, DIM_F, DIM_T], &input[..]))
                     .map_err(|e| anyhow!("separation input: {e}"))?;
-                let outputs = session.run(ort::inputs![tensor]).map_err(|e| anyhow!("separation: {e}"))?;
-                let (_, data) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("separation output: {e}"))?;
+                let outputs = session
+                    .run(ort::inputs![tensor])
+                    .map_err(|e| anyhow!("separation: {e}"))?;
+                let (_, data) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow!("separation output: {e}"))?;
                 data.to_vec()
             };
 
@@ -173,7 +188,9 @@ impl Transforms {
             for (k, f) in frame.iter_mut().enumerate() {
                 *f = sample(offset + k as isize) * self.window[k];
             }
-            self.stft.process(&mut frame, &mut spec).expect("fft sizes are fixed");
+            self.stft
+                .process(&mut frame, &mut spec)
+                .expect("fft sizes are fixed");
             for f in 0..DIM_F {
                 re[f * DIM_T + t] = spec[f].re;
                 im[f * DIM_T + t] = spec[f].im;
@@ -191,12 +208,18 @@ impl Transforms {
         let mut frame = vec![0.0f32; N_FFT];
         for t in 0..DIM_T {
             for (f, s) in spec.iter_mut().enumerate() {
-                *s = if f < DIM_F { Complex32::new(re[f * DIM_T + t], im[f * DIM_T + t]) } else { Complex32::default() };
+                *s = if f < DIM_F {
+                    Complex32::new(re[f * DIM_T + t], im[f * DIM_T + t])
+                } else {
+                    Complex32::default()
+                };
             }
             // A real signal's DC and Nyquist bins are real.
             spec[0].im = 0.0;
             spec[N_BINS - 1].im = 0.0;
-            self.istft.process(&mut spec, &mut frame).expect("fft sizes are fixed");
+            self.istft
+                .process(&mut spec, &mut frame)
+                .expect("fft sizes are fixed");
             let at = t * HOP;
             for k in 0..N_FFT {
                 let w = self.window[k];
@@ -205,7 +228,15 @@ impl Transforms {
             }
         }
         let pad = N_FFT / 2;
-        (pad..pad + CHUNK).map(|i| if norm[i] > 1e-8 { acc[i] / norm[i] } else { 0.0 }).collect()
+        (pad..pad + CHUNK)
+            .map(|i| {
+                if norm[i] > 1e-8 {
+                    acc[i] / norm[i]
+                } else {
+                    0.0
+                }
+            })
+            .collect()
     }
 }
 
@@ -218,13 +249,18 @@ mod tests {
     #[test]
     fn stft_round_trip() {
         let tf = Transforms::new();
-        let x: Vec<f32> =
-            (0..CHUNK).map(|i| ((i as f32) * 0.013).sin() * 0.5 + ((i as f32) * 0.0021).cos() * 0.2).collect();
+        let x: Vec<f32> = (0..CHUNK)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5 + ((i as f32) * 0.0021).cos() * 0.2)
+            .collect();
         let mut spec = vec![0.0f32; 2 * DIM_F * DIM_T];
         tf.spectrum_into(&x, &mut spec);
         let y = tf.audio_from(&spec);
         // Bins above DIM_F (> ~17.6 kHz) are dropped by design; these tones are far below.
-        let err = x[TRIM..CHUNK - TRIM].iter().zip(&y[TRIM..CHUNK - TRIM]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let err = x[TRIM..CHUNK - TRIM]
+            .iter()
+            .zip(&y[TRIM..CHUNK - TRIM])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
         assert!(err < 1e-3, "max error {err}");
     }
 }

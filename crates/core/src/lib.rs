@@ -12,9 +12,11 @@ pub mod audio;
 pub mod cleanup;
 pub mod export;
 pub mod language;
+pub mod mixed;
 pub mod models;
 #[cfg(feature = "separation")]
 pub mod separate;
+pub mod subsonic;
 #[cfg(feature = "whisper")]
 pub mod transcribe;
 

@@ -68,7 +68,12 @@ pub fn render(lines: &[Line], format: Format, info: &SongInfo, language: &str) -
 
 fn lrc_time(ms: u64) -> String {
     let centis = ms / 10;
-    format!("{:02}:{:02}.{:02}", centis / 6000, (centis / 100) % 60, centis % 100)
+    format!(
+        "{:02}:{:02}.{:02}",
+        centis / 6000,
+        (centis / 100) % 60,
+        centis % 100
+    )
 }
 
 fn one_line(s: &str) -> String {
@@ -78,8 +83,13 @@ fn one_line(s: &str) -> String {
 /// Where to write the lyrics for `audio`: same file name, new extension,
 /// either next to the audio or inside `out_dir`.
 pub fn output_path(audio: &Path, out_dir: Option<&Path>, format: Format) -> PathBuf {
-    let name = audio.file_stem().map(|s| s.to_os_string()).unwrap_or_else(|| "lyrics".into());
-    let dir = out_dir.map(Path::to_path_buf).unwrap_or_else(|| audio.parent().map(Path::to_path_buf).unwrap_or_default());
+    let name = audio
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "lyrics".into());
+    let dir = out_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| audio.parent().map(Path::to_path_buf).unwrap_or_default());
     dir.join(name).with_extension(format.extension())
 }
 
@@ -87,7 +97,13 @@ pub fn output_path(audio: &Path, out_dir: Option<&Path>, format: Format) -> Path
 pub fn safe_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let trimmed = cleaned.trim().trim_end_matches('.').trim();
     let mut out: String = trimmed.chars().take(150).collect();
@@ -95,7 +111,9 @@ pub fn safe_file_name(name: &str) -> String {
         out = "lyrics".into();
     }
     // Reserved device names on Windows.
-    const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "LPT1", "LPT2", "LPT3"];
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "LPT1", "LPT2", "LPT3",
+    ];
     if RESERVED.contains(&out.to_ascii_uppercase().as_str()) {
         out.push('_');
     }
@@ -107,31 +125,59 @@ mod tests {
     use super::*;
 
     fn line(start: u64, text: &str, new_stanza: bool) -> Line {
-        Line { start_ms: start, end_ms: start + 1000, text: text.into(), new_stanza }
+        Line {
+            start_ms: start,
+            end_ms: start + 1000,
+            text: text.into(),
+            new_stanza,
+        }
     }
 
     #[test]
     fn txt_has_stanza_breaks() {
-        let lines = [line(0, "One", false), line(1000, "Two", false), line(9000, "Three", true)];
+        let lines = [
+            line(0, "One", false),
+            line(1000, "Two", false),
+            line(9000, "Three", true),
+        ];
         assert_eq!(to_txt(&lines), "One\nTwo\n\nThree\n");
     }
 
     #[test]
     fn lrc_timestamps() {
-        let info = SongInfo { title: Some("Song".into()), artist: Some("Band".into()) };
+        let info = SongInfo {
+            title: Some("Song".into()),
+            artist: Some("Band".into()),
+        };
         let lrc = to_lrc(&[line(83_450, "Hi", false)], &info, "nl");
-        assert_eq!(lrc, "[ti:Song]\n[ar:Band]\n[la:nl]\n[re:Tranza]\n[01:23.45]Hi\n");
+        assert_eq!(
+            lrc,
+            "[ti:Song]\n[ar:Band]\n[la:nl]\n[re:Tranza]\n[01:23.45]Hi\n"
+        );
     }
 
     #[test]
     fn output_paths() {
-        assert_eq!(output_path(Path::new("/m/a/song.flac"), None, Format::Txt), PathBuf::from("/m/a/song.txt"));
-        assert_eq!(output_path(Path::new("/m/a/song.flac"), Some(Path::new("/o")), Format::Lrc), PathBuf::from("/o/song.lrc"));
+        assert_eq!(
+            output_path(Path::new("/m/a/song.flac"), None, Format::Txt),
+            PathBuf::from("/m/a/song.txt")
+        );
+        assert_eq!(
+            output_path(
+                Path::new("/m/a/song.flac"),
+                Some(Path::new("/o")),
+                Format::Lrc
+            ),
+            PathBuf::from("/o/song.lrc")
+        );
     }
 
     #[test]
     fn safe_names() {
-        assert_eq!(safe_file_name("AC/DC - What? *Live*"), "AC_DC - What_ _Live_");
+        assert_eq!(
+            safe_file_name("AC/DC - What? *Live*"),
+            "AC_DC - What_ _Live_"
+        );
         assert_eq!(safe_file_name("con"), "con_");
         assert_eq!(safe_file_name("..."), "lyrics");
     }

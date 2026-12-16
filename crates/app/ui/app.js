@@ -5,16 +5,20 @@ const dialog = window.__TAURI__.dialog;
 
 const $ = (id) => document.getElementById(id);
 const STAGE_TEXT = {
-  queued: 'Waiting', loading: 'Loading model…', decoding: 'Reading audio…', isolating: 'Isolating vocals',
+  queued: 'Waiting', loading: 'Loading model…', downloading: 'Downloading', decoding: 'Reading audio…',
+  isolating: 'Isolating vocals',
   transcribing: 'Transcribing',
   done: 'Done', skipped: 'Already done', error: 'Failed', cancelled: 'Cancelled',
 };
-const LANG_NAME = { en: 'English', nl: 'Dutch' };
+const LANG_NAME = { en: 'English', nl: 'Dutch', 'nl+en': 'Dutch + English', 'en+nl': 'English + Dutch' };
 
 let settings = null;
 let models = [];
 let extensions = [];
-let items = []; // { path, name, stage, progress, message, lyrics, language, outputs, seconds }
+// Queue entries: { kind: 'file', path } or { kind: 'server', song }, plus key, name, stage, progress,
+// message, lyrics, language, outputs, seconds.
+let items = [];
+let serverOutDir = '';
 let selected = -1;
 let busy = false;
 let download = null; // { model, done, total }
@@ -28,6 +32,7 @@ async function init() {
   extensions = snap.extensions;
   busy = snap.busy;
   $('isolate-row').hidden = !snap.can_isolate;
+  serverOutDir = snap.server_out_dir;
   $('formats').textContent = 'mp3, flac, wav, ogg, opus, m4a and more';
   renderSettings();
   render();
@@ -47,6 +52,17 @@ async function init() {
   });
 }
 
+// ---------------------------------------------------------------- tabs
+
+$('tabs').addEventListener('click', (e) => {
+  const tab = e.target.closest('button')?.dataset.tab;
+  if (!tab) return;
+  for (const b of $('tabs').querySelectorAll('button')) b.classList.toggle('on', b.dataset.tab === tab);
+  $('tab-files').hidden = tab !== 'files';
+  $('tab-server').hidden = tab !== 'server';
+  if (tab === 'server') window.openServerTab?.();
+});
+
 // ---------------------------------------------------------------- settings
 
 function renderSettings() {
@@ -65,9 +81,19 @@ function renderSettings() {
     for (const b of $(id).querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === settings[id]);
   }
   $('isolate').checked = !!settings.isolate;
-  $('outdir').textContent = settings.out_dir ?? 'Next to each audio file';
-  $('outdir').title = settings.out_dir ?? '';
   $('reset-out').hidden = !settings.out_dir;
+  renderOutDir();
+}
+
+// Server songs have no folder of their own: say where their lyrics go.
+function renderOutDir() {
+  const el = $('outdir');
+  el.textContent = settings.out_dir ?? 'Next to each audio file';
+  el.title = settings.out_dir ?? '';
+  const note = $('outdir-note');
+  note.hidden = !!settings.out_dir || !items.some((i) => i.kind === 'server');
+  note.textContent = `Server songs: ${serverOutDir}`;
+  note.title = serverOutDir;
 }
 
 async function saveSettings(patch) {
@@ -95,17 +121,27 @@ $('reset-out').addEventListener('click', () => saveSettings({ out_dir: null }));
 async function addPaths(paths) {
   if (!paths?.length || busy) return;
   const files = await invoke('expand_paths', { paths });
-  const known = new Set(items.map((i) => i.path));
-  let added = 0;
-  for (const path of files) {
-    if (known.has(path)) continue;
-    items.push({ path, name: path.split(/[\\/]/).pop(), stage: 'queued', progress: 0 });
-    added++;
-  }
+  const added = addItems(files.map((path) => ({ kind: 'file', path, key: path, name: path.split(/[\\/]/).pop() })));
   if (!added) setStatus(files.length ? 'Those songs are already in the list.' : 'No audio files found there.');
   else setStatus('');
-  render();
 }
+
+/** Add queue entries that aren't there yet; returns how many were new. */
+function addItems(entries) {
+  if (busy) return 0;
+  const known = new Set(items.map((i) => i.key));
+  let added = 0;
+  for (const e of entries) {
+    if (known.has(e.key)) continue;
+    known.add(e.key);
+    items.push({ ...e, stage: 'queued', progress: 0 });
+    added++;
+  }
+  render();
+  return added;
+}
+
+function inQueue(key) { return items.some((i) => i.key === key); }
 
 $('add-files').addEventListener('click', async () => {
   const picked = await dialog.open({
@@ -118,7 +154,7 @@ $('add-folder').addEventListener('click', async () => {
   const dir = await dialog.open({ directory: true, title: 'Choose a folder of songs' });
   if (dir) addPaths([dir]);
 });
-$('clear').addEventListener('click', () => { items = []; selected = -1; render(); });
+$('clear').addEventListener('click', () => { items = []; selected = -1; render(); window.onQueueChanged?.(); });
 
 $('start').addEventListener('click', async () => {
   // Re-run everything that isn't finished; finished songs are kept as they are.
@@ -129,7 +165,9 @@ $('start').addEventListener('click', async () => {
   busy = true;
   render();
   try {
-    await invoke('transcribe', { files: run.map((i) => i.path) });
+    await invoke('transcribe', {
+      items: run.map((i) => (i.kind === 'server' ? { kind: 'server', song: i.song } : { kind: 'file', path: i.path })),
+    });
   } catch (e) {
     busy = false;
     setStatus(String(e));
@@ -160,6 +198,7 @@ function onJob(ev) {
 // ---------------------------------------------------------------- render
 
 function render() {
+  renderOutDir();
   const q = $('queue');
   q.innerHTML = '';
   items.forEach((it, idx) => {
@@ -169,13 +208,19 @@ function render() {
 
     const name = document.createElement('span');
     name.className = 'name';
-    name.textContent = it.name;
-    name.title = it.path;
+    if (it.kind === 'server') {
+      const b = document.createElement('span');
+      b.className = 'badge';
+      b.textContent = 'server';
+      name.append(b);
+    }
+    name.append(it.name);
+    name.title = it.kind === 'server' ? `${it.song.album} (on the server)` : it.path;
 
     const right = document.createElement('span');
     right.className = `state ${it.stage}`;
     let label = STAGE_TEXT[it.stage] ?? it.stage;
-    const measured = ['isolating', 'transcribing'].includes(it.stage) && it.progress > 0;
+    const measured = ['downloading', 'isolating', 'transcribing'].includes(it.stage) && it.progress > 0;
     if (measured) label += ` ${it.progress}%`;
     if (it.stage === 'done' && it.language) label += ` · ${LANG_NAME[it.language] ?? it.language}`;
     right.textContent = label;
@@ -189,12 +234,13 @@ function render() {
         items.splice(idx, 1);
         if (selected >= items.length) selected = items.length - 1;
         render();
+        window.onQueueChanged?.();
       };
       right.append(' ', x);
     }
     li.append(name, right);
 
-    if (['loading', 'decoding', 'isolating', 'transcribing'].includes(it.stage)) {
+    if (['loading', 'downloading', 'decoding', 'isolating', 'transcribing'].includes(it.stage)) {
       const bar = document.createElement('div');
       bar.className = 'bar' + (measured ? '' : ' indeterminate');
       const fill = document.createElement('i');
@@ -217,7 +263,7 @@ function render() {
   $('start').disabled = !n || busy;
   $('start').textContent = busy ? 'Working…' : 'Transcribe';
   $('cancel').hidden = !busy;
-  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'isolate']) $(id).disabled = busy;
+  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'isolate', 'add-all']) $(id).disabled = busy;
   for (const b of document.querySelectorAll('.seg button')) b.disabled = busy;
 
   renderViewer();
@@ -230,7 +276,7 @@ function renderViewer() {
   $('empty').hidden = has;
   $('viewer').hidden = !has;
   if (!has) return;
-  $('v-title').textContent = it.name.replace(/\.[^.]+$/, '');
+  $('v-title').textContent = it.kind === 'server' ? it.name : it.name.replace(/\.[^.]+$/, '');
   const meta = [];
   if (it.language) meta.push(LANG_NAME[it.language] ?? it.language);
   if (it.seconds) meta.push(`${Math.round(it.seconds)} s`);

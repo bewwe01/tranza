@@ -3,8 +3,8 @@
 Transcribe song lyrics from audio files, offline, with [whisper.cpp](https://github.com/ggerganov/whisper.cpp).
 English and Dutch are first-class; any other Whisper language also works.
 
-**Status:** phase 2 of the [plan](#roadmap). The desktop app and the command-line tool work;
-Navidrome / Boozie Archive sources and the Android app are next.
+**Status:** desktop app and command line work, with vocal isolation, mixed Dutch/English
+songs and Navidrome. Boozie Archive and the Android app are next (see [roadmap](#roadmap)).
 
 ## Desktop app
 
@@ -16,6 +16,20 @@ Drop songs or folders on the window, or use **Add files**, pick a model, languag
 output format, and press **Transcribe**. Lyrics show up next to the list and are saved as
 `.txt` / `.lrc`, next to each song or in a folder you choose. Files passed on the command
 line, or via *Open with → Tranza*, are queued at start.
+
+### Navidrome
+
+The **Navidrome** tab signs in to a Navidrome server, or any Subsonic-compatible one
+(Gonic, Airsonic, Ampache…). Type the address as you would in a browser:
+`192.168.1.10:4533`, `https://music.example.com`, or a link copied from the Navidrome web
+app. Browse **Artists → Albums → Songs** or **Playlists**, or search, and add single songs
+or a whole album with **Add all**. Server songs are downloaded to a temporary file,
+transcribed, and the file is removed again; their lyrics are saved as
+`Artist - Title.txt` in the folder you chose, or in `Documents\Tranza Lyrics`.
+
+The password is never stored: Tranza keeps Subsonic's salted token (`md5(password + salt)`)
+and the salt, which the server accepts until you change your password. **Sign out** forgets
+them.
 
 Settings are kept in `%APPDATA%\io.github.bewwe01.tranza\settings.json`.
 
@@ -50,6 +64,13 @@ Models are stored in, in order of preference:
 `-l auto` (default) listens to the two loudest 30-second parts of the song, so a long
 instrumental intro doesn't confuse it, and prefers English or Dutch unless another
 language clearly wins. Use `-l en` or `-l nl` to force one.
+
+For songs that switch between the two, use `-l mixed` (**NL + EN** in the app). Whisper
+transcribes a file in one language and bends sound-alike words of the other towards it
+("Ik close my eyes"), so mixed mode transcribes the song both ways and keeps, for each
+stretch of the song, the version Whisper was more confident about. It takes about twice
+the Whisper time (vocal isolation still runs once). `TRANZA_DEBUG_MIXED=1` prints each
+choice with both scores.
 
 ## Vocal isolation
 
@@ -88,7 +109,7 @@ GitHub Release for tags `v*`.
 |---|---|
 | 1 | Core + CLI ✅ |
 | 2 | Desktop app (Tauri 2): pick files, model manager, progress, cancel ✅ |
-| 3 | Navidrome / Subsonic source: sign in, browse, batch |
+| 3 | Navidrome / Subsonic source: sign in, browse, search, playlists, batch ✅ |
 | 4 | Boozie Archive source, plus "lyrics already exist" check |
 | 5 | Android APK: document picker, foreground service, `small` model |
-| 6 | Vocal isolation before Whisper ✅ (moved ahead), VAD, polish |
+| 6 | Vocal isolation ✅ and mixed NL/EN songs ✅ (moved ahead), VAD, polish |

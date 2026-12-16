@@ -13,6 +13,9 @@ pub enum Language {
     Auto,
     English,
     Dutch,
+    /// Dutch and English in one song: transcribe in both, keep the better
+    /// version of each line (see [`crate::mixed`]). About twice the Whisper time.
+    Mixed,
     Other(String),
 }
 
@@ -20,7 +23,7 @@ impl Language {
     /// The Whisper language code, or `None` for auto-detect.
     pub fn code(&self) -> Option<&str> {
         match self {
-            Language::Auto => None,
+            Language::Auto | Language::Mixed => None,
             Language::English => Some("en"),
             Language::Dutch => Some("nl"),
             Language::Other(code) => Some(code.as_str()),
@@ -49,6 +52,7 @@ impl fmt::Display for Language {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Language::Auto => f.write_str("auto"),
+            Language::Mixed => f.write_str("mixed"),
             other => f.write_str(other.code().unwrap_or("auto")),
         }
     }
@@ -63,8 +67,13 @@ impl FromStr for Language {
             "" | "auto" => Language::Auto,
             "en" | "english" | "engels" => Language::English,
             "nl" | "dutch" | "nederlands" | "vlaams" | "flemish" => Language::Dutch,
+            "mixed" | "mix" | "nl+en" | "en+nl" | "gemengd" => Language::Mixed,
             code if code.len() == 2 || code.len() == 3 => Language::from_code(code),
-            _ => return Err(format!("unknown language '{s}' (use auto, en, nl or a Whisper code)")),
+            _ => {
+                return Err(format!(
+                    "unknown language '{s}' (use auto, en, nl or a Whisper code)"
+                ))
+            }
         })
     }
 }
@@ -78,7 +87,11 @@ mod tests {
         assert_eq!("NL".parse::<Language>().unwrap(), Language::Dutch);
         assert_eq!("english".parse::<Language>().unwrap(), Language::English);
         assert_eq!("auto".parse::<Language>().unwrap(), Language::Auto);
-        assert_eq!("de".parse::<Language>().unwrap(), Language::Other("de".into()));
+        assert_eq!("nl+en".parse::<Language>().unwrap(), Language::Mixed);
+        assert_eq!(
+            "de".parse::<Language>().unwrap(),
+            Language::Other("de".into())
+        );
         assert!("klingon".parse::<Language>().is_err());
     }
 }

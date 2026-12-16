@@ -30,6 +30,8 @@ const HALLUCINATIONS: &[&str] = &[
     "ondertiteld door",
     "tv gelderland",
     "abonneer",
+    // Caption-style labels the Dutch pass writes over English singing.
+    "zang en muziek",
     // Echoes of the optional lyrics prompt.
     "song lyrics",
     "songtekst van een",
@@ -37,7 +39,21 @@ const HALLUCINATIONS: &[&str] = &[
 
 /// Whole lines Whisper produces on silence or fade-outs. Matched exactly
 /// (ignoring case and punctuation), so a lyric that merely contains them stays.
-const HALLUCINATED_LINES: &[&str] = &["thank you", "thanks", "thank you very much", "bye", "you", "dank je", "dank u", "bedankt"];
+const HALLUCINATED_LINES: &[&str] = &[
+    "thank you",
+    "thanks",
+    "thank you very much",
+    "bye",
+    "you",
+    "dank je",
+    "dank u",
+    "bedankt",
+    "music",
+    "muziek",
+    "zang",
+    "applause",
+    "applaus",
+];
 
 /// A line shorter than this (in words) is joined to its neighbour instead of
 /// standing alone, so "Oh, I need a win" stays one line.
@@ -49,7 +65,11 @@ const MIN_LINE_WORDS: usize = 3;
 /// length, which is close enough for `.lrc`.
 pub fn split_timed(text: &str, start_ms: u64, end_ms: u64) -> Vec<(String, u64, u64)> {
     let pieces = split_lines(text);
-    let total: usize = pieces.iter().map(|p| p.chars().count()).sum::<usize>().max(1);
+    let total: usize = pieces
+        .iter()
+        .map(|p| p.chars().count())
+        .sum::<usize>()
+        .max(1);
     let span = end_ms.saturating_sub(start_ms);
     let mut out = Vec::with_capacity(pieces.len());
     let mut done = 0usize;
@@ -103,7 +123,10 @@ pub fn split_lines(text: &str) -> Vec<String> {
 
 fn is_pronoun_i(word: &str) -> bool {
     let w = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’');
-    matches!(w, "I" | "I'm" | "I'll" | "I'd" | "I've" | "I’m" | "I’ll" | "I’d" | "I’ve")
+    matches!(
+        w,
+        "I" | "I'm" | "I'll" | "I'd" | "I've" | "I’m" | "I’ll" | "I’d" | "I’ve"
+    )
 }
 
 /// A tidied line, still carrying its timing (used for `.lrc`).
@@ -123,10 +146,18 @@ pub fn tidy(transcript: &Transcript) -> Vec<Line> {
     let mut last_end: Option<u64> = None;
 
     for seg in &transcript.segments {
-        let Some(text) = clean_text(&seg.text) else { continue };
+        let Some(text) = clean_text(&seg.text) else {
+            continue;
+        };
 
-        for (i, (piece, start_ms, end_ms)) in split_timed(&text, seg.start_ms, seg.end_ms).into_iter().enumerate() {
-            let is_repeat = lines.last().map(|l| same_line(&l.text, &piece)).unwrap_or(false);
+        for (i, (piece, start_ms, end_ms)) in split_timed(&text, seg.start_ms, seg.end_ms)
+            .into_iter()
+            .enumerate()
+        {
+            let is_repeat = lines
+                .last()
+                .map(|l| same_line(&l.text, &piece))
+                .unwrap_or(false);
             if is_repeat {
                 repeats += 1;
                 if repeats >= MAX_REPEATS {
@@ -141,7 +172,12 @@ pub fn tidy(transcript: &Transcript) -> Vec<Line> {
                 Some(end) if i == 0 => start_ms.saturating_sub(end) >= STANZA_GAP_MS,
                 _ => false,
             };
-            lines.push(Line { start_ms, end_ms, text: piece, new_stanza });
+            lines.push(Line {
+                start_ms,
+                end_ms,
+                text: piece,
+                new_stanza,
+            });
             last_end = Some(end_ms);
         }
     }
@@ -153,7 +189,9 @@ pub fn clean_text(raw: &str) -> Option<String> {
     let mut text = strip_tags(raw);
     text = text.replace(['♪', '♫', '♬', '🎵', '🎶'], " ");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = text.trim_matches(|c: char| c == '-' || c == '"' || c.is_whitespace()).to_string();
+    let text = text
+        .trim_matches(|c: char| c == '-' || c == '"' || c.is_whitespace())
+        .to_string();
 
     // Lines without a single letter ("1.", "...") are never lyrics.
     if text.is_empty() || !text.chars().any(char::is_alphabetic) {
@@ -163,7 +201,10 @@ pub fn clean_text(raw: &str) -> Option<String> {
     if HALLUCINATIONS.iter().any(|h| lower.contains(h)) {
         return None;
     }
-    let bare: String = lower.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
+    let bare: String = lower
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ')
+        .collect();
     if HALLUCINATED_LINES.contains(&bare.trim()) {
         return None;
     }
@@ -197,15 +238,31 @@ fn strip_tags(s: &str) -> String {
 /// Only treat them as annotations when they hold a known sound tag.
 fn looks_like_annotation(s: &str) -> bool {
     const TAGS: &[&str] = &[
-        "(music", "(muziek", "(applause", "(applaus", "(instrumental", "(laughs", "(lacht", "(singing", "(zingt",
-        "(upbeat", "(soft music", "(inaudible", "(onverstaanbaar",
+        "(music",
+        "(muziek",
+        "(applause",
+        "(applaus",
+        "(instrumental",
+        "(laughs",
+        "(lacht",
+        "(singing",
+        "(zingt",
+        "(upbeat",
+        "(soft music",
+        "(inaudible",
+        "(onverstaanbaar",
     ];
     let lower = s.to_lowercase();
     TAGS.iter().any(|t| lower.contains(t))
 }
 
 fn same_line(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
     norm(a) == norm(b)
 }
 
@@ -219,7 +276,11 @@ fn capitalise_first(s: &str) -> String {
 
 /// Convenience for building segments in tests and callers.
 pub fn seg(start_ms: u64, end_ms: u64, text: &str) -> Segment {
-    Segment { start_ms, end_ms, text: text.to_string() }
+    Segment {
+        start_ms,
+        end_ms,
+        text: text.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -227,7 +288,10 @@ mod tests {
     use super::*;
 
     fn t(segs: Vec<Segment>) -> Transcript {
-        Transcript { language: "en".into(), segments: segs }
+        Transcript {
+            language: "en".into(),
+            segments: segs,
+        }
     }
 
     #[test]
@@ -263,11 +327,20 @@ mod tests {
     #[test]
     fn splits_long_segments_into_lines() {
         assert_eq!(
-            split_lines("Staring at the sky, looking at the sun Why am I starting to feel so alone"),
-            ["Staring at the sky", "Looking at the sun", "Why am I starting to feel so alone"]
+            split_lines(
+                "Staring at the sky, looking at the sun Why am I starting to feel so alone"
+            ),
+            [
+                "Staring at the sky",
+                "Looking at the sun",
+                "Why am I starting to feel so alone"
+            ]
         );
         // Short bits stay attached; "I" never starts a split.
-        assert_eq!(split_lines("Oh, I need a win, oh, I need a win"), ["Oh, I need a win", "Oh, I need a win"]);
+        assert_eq!(
+            split_lines("Oh, I need a win, oh, I need a win"),
+            ["Oh, I need a win", "Oh, I need a win"]
+        );
         assert_eq!(split_lines("Mijn moeite weg"), ["Mijn moeite weg"]);
     }
 
@@ -285,12 +358,22 @@ mod tests {
         assert_eq!(clean_text("1."), None);
         assert_eq!(clean_text("Song lyrics."), None);
         assert_eq!(clean_text("Thank you."), None);
-        assert_eq!(clean_text("Thank you for the love").unwrap(), "Thank you for the love");
+        assert_eq!(
+            clean_text("Thank you for the love").unwrap(),
+            "Thank you for the love"
+        );
     }
 
     #[test]
     fn stanza_breaks_on_long_pauses() {
-        let lines = tidy(&t(vec![seg(0, 1000, "a"), seg(1500, 2000, "b"), seg(6000, 7000, "c")]));
-        assert_eq!(lines.iter().map(|l| l.new_stanza).collect::<Vec<_>>(), [false, false, true]);
+        let lines = tidy(&t(vec![
+            seg(0, 1000, "a"),
+            seg(1500, 2000, "b"),
+            seg(6000, 7000, "c"),
+        ]));
+        assert_eq!(
+            lines.iter().map(|l| l.new_stanza).collect::<Vec<_>>(),
+            [false, false, true]
+        );
     }
 }

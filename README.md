@@ -3,8 +3,18 @@
 Transcribe song lyrics from audio files, offline, with [whisper.cpp](https://github.com/ggerganov/whisper.cpp).
 English and Dutch are first-class; any other Whisper language also works.
 
-**Status:** phase 1 of the [plan](#roadmap). The command-line tool works; the desktop UI,
+**Status:** phase 2 of the [plan](#roadmap). The desktop app and the command-line tool work;
 Navidrome / Boozie Archive sources and the Android app are next.
+
+## Desktop app
+
+`Tranza.exe` is a single portable file (Windows 10/11; it uses the built-in WebView2).
+Drop songs or folders on the window, or use **Add files**, pick a model, language and
+output format, and press **Transcribe**. Lyrics show up next to the list and are saved as
+`.txt` / `.lrc`, next to each song or in a folder you choose. Files passed on the command
+line, or via *Open with → Tranza*, are queued at start.
+
+Settings are kept in `%APPDATA%\io.github.bewwe01.tranza\settings.json`.
 
 ## Command line
 
@@ -49,10 +59,11 @@ repetition loops, makes stanza breaks at pauses) → `.txt` / `.lrc`.
 
 ```bash
 cargo build --release            # needs a C/C++ compiler and CMake
+                                 # (Linux GUI also needs libwebkit2gtk-4.1-dev)
 cargo test --workspace
 ```
 
-CI builds a portable `tranza.exe` (static C runtime) on every push, and attaches it to a
+CI builds a portable `Tranza.exe` (GUI) and `tranza-cli.exe` (static C runtime) on every push, and attaches it to a
 GitHub Release for tags `v*`.
 
 ## Roadmap
@@ -60,7 +71,7 @@ GitHub Release for tags `v*`.
 | Phase | |
 |---|---|
 | 1 | Core + CLI ✅ |
-| 2 | Desktop app (Tauri 2): pick files, model manager, progress, cancel |
+| 2 | Desktop app (Tauri 2): pick files, model manager, progress, cancel ✅ |
 | 3 | Navidrome / Subsonic source: sign in, browse, batch |
 | 4 | Boozie Archive source, plus "lyrics already exist" check |
 | 5 | Android APK: document picker, foreground service, `small` model |

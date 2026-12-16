@@ -2,3 +2,4 @@
 *.bin
 *.bin.part
 /models
+/crates/app/gen

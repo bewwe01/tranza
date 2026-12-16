@@ -18,7 +18,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release --workspace
+      # The GUI crate needs WebKitGTK on Linux; the engine and CLI are what we test here.
+      - run: cargo test --release -p tranza-core -p tranza-cli
 
   windows:
     name: Portable exe (Windows x64)
@@ -30,7 +31,13 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p tranza-cli
+      - run: cargo build --release -p tranza-cli -p tranza-app
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/tranza-app.exe dist/Tranza.exe
+          cp target/release/tranza.exe dist/tranza-cli.exe
       - name: Smoke test
         shell: bash
         run: |
@@ -39,7 +46,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: tranza-windows-x64
-          path: target/release/tranza.exe
+          path: dist/
 
   android:
     name: Android cross-compile check (arm64)
@@ -68,4 +75,6 @@ jobs:
           name: tranza-windows-x64
       - uses: softprops/action-gh-release@v2
         with:
-          files: tranza.exe
+          files: |
+            Tranza.exe
+            tranza-cli.exe

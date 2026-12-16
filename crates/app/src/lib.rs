@@ -1,0 +1,396 @@
+//! Tranza app backend: the commands the UI calls, running the core pipeline
+//! on a worker thread and reporting progress back as events.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tranza_core::export::{self, Format, SongInfo};
+use tranza_core::transcribe::{Options, Transcriber};
+use tranza_core::{audio, cleanup, models, Language};
+
+// ---------------------------------------------------------------------------
+// Settings
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub model: String,
+    /// "auto", "en" or "nl".
+    pub language: String,
+    /// "txt", "lrc" or "both".
+    pub format: String,
+    /// None: write lyrics next to each audio file.
+    pub out_dir: Option<String>,
+    pub overwrite: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            model: if cfg!(mobile) { models::DEFAULT_MOBILE } else { models::DEFAULT_DESKTOP }.to_string(),
+            language: "auto".into(),
+            format: "txt".into(),
+            out_dir: None,
+            overwrite: true,
+        }
+    }
+}
+
+impl Settings {
+    fn formats(&self) -> Vec<Format> {
+        match self.format.as_str() {
+            "lrc" => vec![Format::Lrc],
+            "both" => vec![Format::Txt, Format::Lrc],
+            _ => vec![Format::Txt],
+        }
+    }
+}
+
+fn settings_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("settings.json"))
+}
+
+fn load_settings(app: &AppHandle) -> Settings {
+    settings_path(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// State
+
+struct Engine {
+    model_path: PathBuf,
+    transcriber: Arc<Transcriber>,
+}
+
+pub struct AppState {
+    settings: Mutex<Settings>,
+    engine: Mutex<Option<Engine>>,
+    cancel: Arc<AtomicBool>,
+    busy: AtomicBool,
+    models_dir: PathBuf,
+}
+
+fn models_dir(app: &AppHandle) -> PathBuf {
+    if cfg!(mobile) {
+        app.path().app_data_dir().map(|d| d.join("models")).unwrap_or_else(|_| models::default_dir())
+    } else {
+        models::default_dir()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Payloads sent to the UI
+
+#[derive(Serialize, Clone)]
+struct ModelView {
+    id: &'static str,
+    size_mb: u32,
+    description: &'static str,
+    installed: bool,
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    settings: Settings,
+    models: Vec<ModelView>,
+    models_dir: String,
+    busy: bool,
+    extensions: &'static [&'static str],
+}
+
+#[derive(Serialize, Clone, Default)]
+struct JobEvent {
+    index: usize,
+    /// queued | loading | decoding | transcribing | done | skipped | error | cancelled
+    stage: &'static str,
+    progress: i32,
+    message: Option<String>,
+    lyrics: Option<String>,
+    language: Option<String>,
+    outputs: Vec<String>,
+    seconds: Option<f64>,
+}
+
+#[derive(Serialize, Clone)]
+struct DownloadEvent {
+    model: String,
+    done: u64,
+    total: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+#[tauri::command]
+fn get_state(state: State<AppState>) -> Snapshot {
+    let settings = state.settings.lock().unwrap().clone();
+    Snapshot {
+        models: model_views(&state.models_dir),
+        models_dir: state.models_dir.display().to_string(),
+        busy: state.busy.load(Ordering::Relaxed),
+        settings,
+        extensions: audio::SUPPORTED_EXTENSIONS,
+    }
+}
+
+fn model_views(dir: &Path) -> Vec<ModelView> {
+    models::MODELS
+        .iter()
+        .map(|m| ModelView { id: m.id, size_mb: m.size_mb, description: m.description, installed: m.is_installed(dir) })
+        .collect()
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<(), String> {
+    *state.settings.lock().unwrap() = settings.clone();
+    if let Some(path) = settings_path(&app) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Turn dropped or picked paths into a sorted list of audio files (folders are searched).
+#[tauri::command]
+fn expand_paths(paths: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in paths {
+        collect(Path::new(&p), &mut out, 0);
+    }
+    out.into_iter().map(|p| p.display().to_string()).collect()
+}
+
+fn collect(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if path.is_dir() {
+        if depth > 8 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(path) else { return };
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        entries.sort();
+        for e in entries {
+            collect(&e, out, depth + 1);
+        }
+    } else if audio::is_supported(path) && !out.iter().any(|p| p == path) {
+        out.push(path.to_path_buf());
+    }
+}
+
+/// Audio files passed on the command line ("Open with → Tranza", or dropped on the exe).
+#[tauri::command]
+fn initial_files() -> Vec<String> {
+    expand_paths(std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect())
+}
+
+#[tauri::command]
+fn cancel(state: State<AppState>) {
+    state.cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn reveal(path: String) -> Result<(), String> {
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("Busy with another job".into());
+    }
+    state.cancel.store(false, Ordering::Relaxed);
+    let app2 = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let state = app2.state::<AppState>();
+        ensure_model(&app2, &state, &id).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r.map_err(|e| format!("{e:#}")));
+    state.busy.store(false, Ordering::SeqCst);
+    result
+}
+
+/// Start transcribing `files`; progress arrives as `job` events, then `batch-done`.
+#[tauri::command]
+fn transcribe(app: AppHandle, state: State<AppState>, files: Vec<String>) -> Result<(), String> {
+    if files.is_empty() {
+        return Err("No files selected".into());
+    }
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("Already transcribing".into());
+    }
+    state.cancel.store(false, Ordering::Relaxed);
+    let settings = state.settings.lock().unwrap().clone();
+
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        run_batch(&app, &state, &settings, &files);
+        state.busy.store(false, Ordering::SeqCst);
+        let _ = app.emit("batch-done", ());
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Work
+
+fn ensure_model(app: &AppHandle, state: &AppState, id: &str) -> anyhow::Result<PathBuf> {
+    let model = models::find(id).ok_or_else(|| anyhow::anyhow!("Unknown model '{id}'"))?;
+    if model.is_installed(&state.models_dir) {
+        return Ok(model.path_in(&state.models_dir));
+    }
+    let mut last_emit = Instant::now();
+    let path = models::download(model, &state.models_dir, &state.cancel, &mut |done, total| {
+        if last_emit.elapsed().as_millis() >= 150 || Some(done) == total {
+            last_emit = Instant::now();
+            let _ = app.emit("download", DownloadEvent { model: model.id.into(), done, total });
+        }
+    })?;
+    let _ = app.emit("models-changed", model_views(&state.models_dir));
+    Ok(path)
+}
+
+fn engine_for(app: &AppHandle, state: &AppState, model_id: &str) -> anyhow::Result<Arc<Transcriber>> {
+    let path = ensure_model(app, state, model_id)?;
+    let mut engine = state.engine.lock().unwrap();
+    if let Some(e) = engine.as_ref() {
+        if e.model_path == path {
+            return Ok(e.transcriber.clone());
+        }
+    }
+    // Free the old model before loading the next one; large ones are ~1 GB in memory.
+    *engine = None;
+    let transcriber = Arc::new(Transcriber::load(&path, cfg!(feature = "vulkan"))?);
+    *engine = Some(Engine { model_path: path, transcriber: transcriber.clone() });
+    Ok(transcriber)
+}
+
+fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[String]) {
+    let emit = |ev: JobEvent| {
+        let _ = app.emit("job", ev);
+    };
+    let cancelled = || state.cancel.load(Ordering::Relaxed);
+
+    emit(JobEvent { index: 0, stage: "loading", message: Some("Loading model…".into()), ..Default::default() });
+    let transcriber = match engine_for(app, state, &settings.model) {
+        Ok(t) => t,
+        Err(e) => {
+            let stage = if cancelled() { "cancelled" } else { "error" };
+            for index in 0..files.len() {
+                emit(JobEvent { index, stage, message: Some(format!("{e:#}")), ..Default::default() });
+            }
+            return;
+        }
+    };
+
+    let language: Language = settings.language.parse().unwrap_or_default();
+    let formats = settings.formats();
+    let out_dir = settings.out_dir.as_ref().map(PathBuf::from);
+
+    for (index, file) in files.iter().enumerate() {
+        if cancelled() {
+            emit(JobEvent { index, stage: "cancelled", ..Default::default() });
+            continue;
+        }
+        let path = Path::new(file);
+        let targets: Vec<(Format, PathBuf)> =
+            formats.iter().map(|&f| (f, export::output_path(path, out_dir.as_deref(), f))).collect();
+        if !settings.overwrite && targets.iter().all(|(_, p)| p.exists()) {
+            let lyrics = std::fs::read_to_string(&targets[0].1).ok();
+            emit(JobEvent {
+                index,
+                stage: "skipped",
+                progress: 100,
+                message: Some("Lyrics file already exists".into()),
+                lyrics,
+                outputs: targets.iter().map(|(_, p)| p.display().to_string()).collect(),
+                ..Default::default()
+            });
+            continue;
+        }
+
+        let started = Instant::now();
+        emit(JobEvent { index, stage: "decoding", ..Default::default() });
+        let result = (|| -> anyhow::Result<JobEvent> {
+            let audio = audio::load(path)?;
+            emit(JobEvent { index, stage: "transcribing", ..Default::default() });
+            let app2 = app.clone();
+            let opts = Options {
+                language: language.clone(),
+                beam_size: if cfg!(mobile) { 1 } else { 5 },
+                cancel: state.cancel.clone(),
+                progress: Some(Arc::new(move |p| {
+                    let _ = app2.emit("job", JobEvent { index, stage: "transcribing", progress: p, ..Default::default() });
+                })),
+                ..Options::default()
+            };
+            let transcript = transcriber.transcribe(&audio.samples, &opts)?;
+            let lines = cleanup::tidy(&transcript);
+            let info = SongInfo { title: audio.title.clone(), artist: audio.artist.clone() };
+            for (format, out) in &targets {
+                if let Some(dir) = out.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(out, export::render(&lines, *format, &info, &transcript.language))?;
+            }
+            Ok(JobEvent {
+                index,
+                stage: "done",
+                progress: 100,
+                lyrics: Some(export::to_txt(&lines)),
+                language: Some(transcript.language),
+                outputs: targets.iter().map(|(_, p)| p.display().to_string()).collect(),
+                message: lines.is_empty().then(|| "No vocals recognised".to_string()),
+                seconds: Some(started.elapsed().as_secs_f64()),
+            })
+        })();
+
+        match result {
+            Ok(ev) => emit(ev),
+            Err(_) if cancelled() => emit(JobEvent { index, stage: "cancelled", ..Default::default() }),
+            Err(e) => emit(JobEvent { index, stage: "error", message: Some(format!("{e:#}")), ..Default::default() }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            app.manage(AppState {
+                settings: Mutex::new(load_settings(&handle)),
+                engine: Mutex::new(None),
+                cancel: Arc::new(AtomicBool::new(false)),
+                busy: AtomicBool::new(false),
+                models_dir: models_dir(&handle),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            save_settings,
+            expand_paths,
+            initial_files,
+            cancel,
+            reveal,
+            download_model,
+            transcribe
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Tranza");
+}

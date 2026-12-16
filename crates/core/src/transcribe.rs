@@ -22,7 +22,8 @@ pub struct Options {
     pub threads: usize,
     /// Beam search width. 5 is Whisper's reference setting; 1 = greedy (faster, for phones).
     pub beam_size: u32,
-    /// Prime the decoder with "Song lyrics." in the right language.
+    /// Prime the decoder with "Song lyrics." in the right language. Off by
+    /// default: on real songs it made Whisper echo the prompt back instead.
     pub lyrics_prompt: bool,
     /// Called with 0–100 while transcribing.
     pub progress: Option<Arc<dyn Fn(i32) + Send + Sync>>,
@@ -36,7 +37,7 @@ impl Default for Options {
             language: Language::Auto,
             threads: 0,
             beam_size: 5,
-            lyrics_prompt: true,
+            lyrics_prompt: false,
             progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }

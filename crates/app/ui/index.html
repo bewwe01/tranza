@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tranza</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <section class="left">
+      <header class="brand">
+        <img src="logo.png" alt="" width="36" height="36" />
+        <div>
+          <h1>Tranza</h1>
+          <p>Lyrics from any song, transcribed on this device</p>
+        </div>
+      </header>
+
+      <div class="settings">
+        <label class="field">
+          <span>Model</span>
+          <select id="model"></select>
+        </label>
+
+        <div class="field">
+          <span>Language</span>
+          <div class="seg" id="language">
+            <button data-v="auto">Auto</button>
+            <button data-v="en">English</button>
+            <button data-v="nl">Nederlands</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <span>Save as</span>
+          <div class="seg" id="format">
+            <button data-v="txt">.txt</button>
+            <button data-v="lrc">.lrc (timed)</button>
+            <button data-v="both">Both</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <span>Save to</span>
+          <div class="saveto">
+            <span id="outdir" class="path">Next to each audio file</span>
+            <button id="pick-out" class="link">Change</button>
+            <button id="reset-out" class="link" hidden>Reset</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="drop" class="drop">
+        <div class="drop-text">
+          <strong>Drop songs or folders here</strong>
+          <span id="formats"></span>
+        </div>
+        <div class="drop-actions">
+          <button id="add-files" class="secondary">Add files</button>
+          <button id="add-folder" class="secondary">Add folder</button>
+        </div>
+      </div>
+
+      <div class="queue-head">
+        <span id="queue-count">No songs yet</span>
+        <button id="clear" class="link" hidden>Clear list</button>
+      </div>
+      <ul id="queue" class="queue"></ul>
+
+      <footer class="actions">
+        <div id="status" class="status"></div>
+        <button id="cancel" class="secondary" hidden>Cancel</button>
+        <button id="start" class="primary" disabled>Transcribe</button>
+      </footer>
+    </section>
+
+    <section class="right">
+      <div id="empty" class="empty">
+        <p>Lyrics appear here.</p>
+        <p class="muted">Add a song, press <b>Transcribe</b>, then pick it in the list.</p>
+      </div>
+      <div id="viewer" class="viewer" hidden>
+        <div class="viewer-head">
+          <div>
+            <h2 id="v-title"></h2>
+            <p id="v-meta" class="muted"></p>
+          </div>
+          <div class="viewer-actions">
+            <button id="copy" class="secondary">Copy</button>
+            <button id="show" class="secondary">Show file</button>
+          </div>
+        </div>
+        <pre id="v-text" class="lyrics"></pre>
+      </div>
+    </section>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

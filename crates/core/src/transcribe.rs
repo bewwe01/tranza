@@ -113,8 +113,14 @@ impl Transcriber {
             params.set_initial_prompt(Language::lyrics_prompt(&language));
         }
 
-        let cancel = opts.cancel.clone();
-        params.set_abort_callback_safe(move || cancel.load(Ordering::Relaxed));
+        // Not `set_abort_callback_safe`: in whisper-rs 0.16 it boxes the closure
+        // as a trait object but calls it as the concrete type, so whisper.cpp
+        // reads garbage and aborts the encoder (error -6). Pass the flag directly.
+        // `opts.cancel` outlives `state.full`, so the pointer stays valid.
+        unsafe {
+            params.set_abort_callback(Some(abort_if_cancelled));
+            params.set_abort_callback_user_data(Arc::as_ptr(&opts.cancel) as *mut std::ffi::c_void);
+        }
         if let Some(progress) = opts.progress.clone() {
             params.set_progress_callback_safe(move |p: i32| progress(p));
         }
@@ -141,6 +147,11 @@ impl Transcriber {
         }
         Ok(Transcript { language, segments })
     }
+}
+
+unsafe extern "C" fn abort_if_cancelled(user_data: *mut std::ffi::c_void) -> bool {
+    // SAFETY: user_data is the `AtomicBool` inside `Options::cancel`, alive for the whole call.
+    unsafe { (*(user_data as *const AtomicBool)).load(Ordering::Relaxed) }
 }
 
 /// Pick the language from the parts of the song most likely to hold vocals.

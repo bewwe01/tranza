@@ -9,6 +9,9 @@ Navidrome / Boozie Archive sources and the Android app are next.
 ## Desktop app
 
 `Tranza.exe` is a single portable file (Windows 10/11; it uses the built-in WebView2).
+It needs the Microsoft Visual C++ runtime, which almost every PC already has; if Windows
+reports `VCRUNTIME140.dll` missing, install the *Visual C++ Redistributable (x64)* from
+Microsoft.
 Drop songs or folders on the window, or use **Add files**, pick a model, language and
 output format, and press **Transcribe**. Lyrics show up next to the list and are saved as
 `.txt` / `.lrc`, next to each song or in a folder you choose. Files passed on the command
@@ -76,7 +79,7 @@ cargo build --release            # needs a C/C++ compiler and CMake
 cargo test --workspace
 ```
 
-CI builds a portable `Tranza.exe` (GUI) and `tranza-cli.exe` (static C runtime) on every push, and attaches it to a
+CI builds a portable `Tranza.exe` (GUI) and `tranza-cli.exe` on every push, and attaches it to a
 GitHub Release for tags `v*`.
 
 ## Roadmap

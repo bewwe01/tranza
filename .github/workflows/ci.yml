@@ -24,9 +24,8 @@ jobs:
   windows:
     name: Portable exe (Windows x64)
     runs-on: windows-latest
-    env:
-      # Static C runtime: the exe runs on a clean Windows without VC++ redistributables.
-      RUSTFLAGS: -C target-feature=+crt-static
+    # Shared C runtime (/MD): the prebuilt ONNX Runtime used for vocal isolation is
+    # built that way, and MSVC refuses to link /MD and /MT objects together.
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

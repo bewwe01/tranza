@@ -9,6 +9,12 @@ default = ["whisper"]
 # Off only for quick checks of the audio/text code without building whisper.cpp.
 whisper = ["dep:whisper-rs"]
 vulkan = ["whisper", "whisper-rs/vulkan"]
+# Vocal isolation (MDX-Net via ONNX Runtime). Pick how ONNX Runtime is linked:
+separation = ["dep:ort", "dep:realfft"]
+# Static prebuilt ONNX Runtime, fetched at build time (CI, release builds).
+ort-download = ["separation", "ort/download-binaries", "ort/tls-rustls"]
+# Load onnxruntime from ORT_DYLIB_PATH at run time (local builds without the download).
+ort-dynamic = ["separation", "ort/load-dynamic"]
 
 [dependencies]
 anyhow.workspace = true
@@ -16,6 +22,8 @@ thiserror.workspace = true
 symphonia.workspace = true
 symphonia-adapter-libopus.workspace = true
 rubato.workspace = true
+realfft = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
 whisper-rs = { workspace = true, optional = true }
 ureq.workspace = true
 rustls.workspace = true

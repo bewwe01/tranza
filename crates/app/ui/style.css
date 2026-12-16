@@ -108,3 +108,7 @@ select {
   .queue { max-height: 40vh; }
   .drop { flex-direction: column; align-items: stretch; }
 }
+
+.toggle { display: flex; align-items: center; gap: 9px; cursor: pointer; }
+.toggle input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; flex-shrink: 0; }
+.toggle em { font-style: normal; font-size: 12px; }

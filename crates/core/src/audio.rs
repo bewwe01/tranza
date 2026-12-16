@@ -48,6 +48,39 @@ impl Audio {
     }
 }
 
+/// A song as decoded: left and right channel at the file's own rate (mono
+/// files have both equal). Kept for vocal isolation, which needs stereo.
+#[derive(Debug, Clone, Default)]
+pub struct Decoded {
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    pub sample_rate: u32,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+impl Decoded {
+    /// 16 kHz mono for Whisper.
+    pub fn whisper_samples(&self) -> Result<Vec<f32>> {
+        let mono: Vec<f32> = self.left.iter().zip(&self.right).map(|(l, r)| (l + r) * 0.5).collect();
+        resample(&mono, self.sample_rate, WHISPER_SAMPLE_RATE)
+    }
+
+    /// Both channels at `rate`.
+    pub fn stereo_at(&self, rate: u32) -> Result<(Vec<f32>, Vec<f32>)> {
+        Ok((resample(&self.left, self.sample_rate, rate)?, resample(&self.right, self.sample_rate, rate)?))
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.left.len() as f64 / self.sample_rate.max(1) as f64
+    }
+
+    /// Whisper input plus tags.
+    pub fn into_audio(self) -> Result<Audio> {
+        Ok(Audio { samples: self.whisper_samples()?, title: self.title, artist: self.artist })
+    }
+}
+
 pub fn is_supported(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -57,6 +90,11 @@ pub fn is_supported(path: &Path) -> bool {
 
 /// Decode `path` and convert it to 16 kHz mono.
 pub fn load(path: &Path) -> Result<Audio> {
+    decode(path)?.into_audio()
+}
+
+/// Decode `path`, keeping two channels at the original sample rate.
+pub fn decode(path: &Path) -> Result<Decoded> {
     let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
 
@@ -106,7 +144,8 @@ pub fn load(path: &Path) -> Result<Audio> {
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| anyhow!("{}: codec not supported ({e})", path.display()))?;
 
-    let mut mono: Vec<f32> = Vec::new();
+    let mut left: Vec<f32> = Vec::new();
+    let mut right: Vec<f32> = Vec::new();
     let mut buf: Option<SampleBuffer<f32>> = None;
 
     loop {
@@ -132,18 +171,18 @@ pub fn load(path: &Path) -> Result<Audio> {
             _ => buf.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
         };
         sb.copy_interleaved_ref(decoded);
-        mono.extend(
-            sb.samples()
-                .chunks_exact(channels)
-                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
-        );
+        // First two channels; a mono file feeds both.
+        for frame in sb.samples().chunks_exact(channels) {
+            left.push(frame[0]);
+            right.push(frame[if channels > 1 { 1 } else { 0 }]);
+        }
     }
 
-    if mono.is_empty() {
+    if left.is_empty() {
         bail!("{}: no audio decoded", path.display());
     }
 
-    Ok(Audio { samples: resample(&mono, sample_rate, WHISPER_SAMPLE_RATE)?, title, artist })
+    Ok(Decoded { left, right, sample_rate, title, artist })
 }
 
 /// Tag text without the NUL padding some writers (e.g. WAV INFO chunks) leave.

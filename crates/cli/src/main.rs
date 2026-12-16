@@ -73,6 +73,9 @@ struct TranscribeArgs {
     /// Use the GPU if this build supports one.
     #[arg(long)]
     gpu: bool,
+    /// Skip vocal isolation (faster, less accurate on busy mixes).
+    #[arg(long)]
+    no_isolate: bool,
     /// Prime Whisper with a short "song lyrics" prompt (experimental).
     #[arg(long)]
     prompt: bool,
@@ -180,6 +183,7 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
     }
 
     let model_path = resolve_model(&args.model)?;
+    let separator = load_separator(&args)?;
     eprintln!("Loading model {}", model_path.display());
     let transcriber = Transcriber::load(&model_path, args.gpu)?;
 
@@ -192,7 +196,7 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
             eprintln!("{prefix}: already done, skipping (use --overwrite)");
             continue;
         }
-        if let Err(e) = transcribe_one(&transcriber, file, &targets, &args, &prefix) {
+        if let Err(e) = transcribe_one(&transcriber, separator.as_ref(), file, &targets, &args, &prefix) {
             eprintln!("{prefix}: {e:#}");
             failures += 1;
         }
@@ -203,15 +207,56 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "separation")]
+type Separator = tranza_core::separate::Separator;
+/// Stand-in so the signatures stay the same in builds without vocal isolation.
+#[cfg(not(feature = "separation"))]
+enum Separator {}
+
+#[cfg(feature = "separation")]
+fn load_separator(args: &TranscribeArgs) -> Result<Option<Separator>> {
+    if args.no_isolate {
+        return Ok(None);
+    }
+    let path = download(&models::VOCALS)?;
+    Ok(Some(Separator::load(&path, args.threads)?))
+}
+
+#[cfg(not(feature = "separation"))]
+fn load_separator(_: &TranscribeArgs) -> Result<Option<Separator>> {
+    Ok(None)
+}
+
+/// Whisper input for one song: isolated vocals if a separator is loaded.
+fn whisper_input(separator: Option<&Separator>, song: &audio::Decoded, prefix: &str) -> Result<Vec<f32>> {
+    match separator {
+        #[cfg(feature = "separation")]
+        Some(sep) => {
+            let bar = ProgressBar::new(100)
+                .with_style(ProgressStyle::with_template("{msg} isolating vocals {bar:30} {pos}%").unwrap());
+            bar.set_message(prefix.to_string());
+            let never = AtomicBool::new(false);
+            let samples = sep.vocals_for_whisper(song, &never, &mut |p| bar.set_position((p * 100.0) as u64))?;
+            bar.finish_and_clear();
+            Ok(samples)
+        }
+        #[cfg(not(feature = "separation"))]
+        Some(never) => match *never {},
+        None => song.whisper_samples(),
+    }
+}
+
 fn transcribe_one(
     transcriber: &Transcriber,
+    separator: Option<&Separator>,
     file: &Path,
     targets: &[(Format, PathBuf)],
     args: &TranscribeArgs,
     prefix: &str,
 ) -> Result<()> {
     let started = Instant::now();
-    let audio = audio::load(file)?;
+    let song = audio::decode(file)?;
+    let samples = whisper_input(separator, &song, prefix)?;
 
     let bar = ProgressBar::new(100).with_style(ProgressStyle::with_template("{msg} {bar:30} {pos}%").unwrap());
     bar.set_message(prefix.to_string());
@@ -224,11 +269,11 @@ fn transcribe_one(
         progress: Some(Arc::new(move |p| progress_bar.set_position(p.clamp(0, 100) as u64))),
         ..Options::default()
     };
-    let transcript = transcriber.transcribe(&audio.samples, &opts)?;
+    let transcript = transcriber.transcribe(&samples, &opts)?;
     bar.finish_and_clear();
 
     let lines = cleanup::tidy(&transcript);
-    let info = SongInfo { title: audio.title.clone(), artist: audio.artist.clone() };
+    let info = SongInfo { title: song.title.clone(), artist: song.artist.clone() };
     for (format, path) in targets {
         std::fs::write(path, export::render(&lines, *format, &info, &transcript.language))
             .with_context(|| format!("cannot write {}", path.display()))?;
@@ -237,7 +282,7 @@ fn transcribe_one(
         "{prefix}: {} lines, language {}, {:.0}s audio in {:.1}s → {}",
         lines.len(),
         transcript.language,
-        audio.duration_secs(),
+        song.duration_secs(),
         started.elapsed().as_secs_f64(),
         targets[0].1.display()
     );

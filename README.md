@@ -48,9 +48,22 @@ Models are stored in, in order of preference:
 instrumental intro doesn't confuse it, and prefers English or Dutch unless another
 language clearly wins. Use `-l en` or `-l nl` to force one.
 
+## Vocal isolation
+
+On by default: before Whisper listens, an MDX-Net model (UVR "Kim Vocal 2", 67 MB,
+downloaded on first use) removes the instruments. On the test songs this turned the large
+model's output for a heavily produced English track from nonsense into the full chorus, and
+filled in the verses it had skipped on a Dutch rap track. It roughly doubles the time per
+song. Turn it off with the **Isolate vocals** switch, or `--no-isolate` on the command line.
+
+It runs on ONNX Runtime, linked statically into the exe. For a local build without that
+download, use `--no-default-features --features ort-dynamic` and point `ORT_DYLIB_PATH` at
+an `onnxruntime` library.
+
 ## How it works
 
-`crates/core`: decode (Symphonia + libopus) → 16 kHz mono (rubato) → whisper.cpp
+`crates/core`: decode (Symphonia + libopus) → vocal isolation (MDX-Net, ONNX Runtime)
+→ 16 kHz mono (rubato) → whisper.cpp
 (beam search, no cross-window context, a short "song lyrics" prompt) → clean-up (drops
 `[Music]`, ♪ and subtitle boilerplate such as "Thanks for watching", caps Whisper's
 repetition loops, makes stanza breaks at pauses) → `.txt` / `.lrc`.
@@ -75,4 +88,4 @@ GitHub Release for tags `v*`.
 | 3 | Navidrome / Subsonic source: sign in, browse, batch |
 | 4 | Boozie Archive source, plus "lyrics already exist" check |
 | 5 | Android APK: document picker, foreground service, `small` model |
-| 6 | Vocal isolation before Whisper, VAD, polish |
+| 6 | Vocal isolation before Whisper ✅ (moved ahead), VAD, polish |

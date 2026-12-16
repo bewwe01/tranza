@@ -5,7 +5,8 @@ const dialog = window.__TAURI__.dialog;
 
 const $ = (id) => document.getElementById(id);
 const STAGE_TEXT = {
-  queued: 'Waiting', loading: 'Loading model…', decoding: 'Reading audio…', transcribing: 'Transcribing',
+  queued: 'Waiting', loading: 'Loading model…', decoding: 'Reading audio…', isolating: 'Isolating vocals',
+  transcribing: 'Transcribing',
   done: 'Done', skipped: 'Already done', error: 'Failed', cancelled: 'Cancelled',
 };
 const LANG_NAME = { en: 'English', nl: 'Dutch' };
@@ -26,6 +27,7 @@ async function init() {
   models = snap.models;
   extensions = snap.extensions;
   busy = snap.busy;
+  $('isolate-row').hidden = !snap.can_isolate;
   $('formats').textContent = 'mp3, flac, wav, ogg, opus, m4a and more';
   renderSettings();
   render();
@@ -62,6 +64,7 @@ function renderSettings() {
   for (const id of ['language', 'format']) {
     for (const b of $(id).querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === settings[id]);
   }
+  $('isolate').checked = !!settings.isolate;
   $('outdir').textContent = settings.out_dir ?? 'Next to each audio file';
   $('outdir').title = settings.out_dir ?? '';
   $('reset-out').hidden = !settings.out_dir;
@@ -74,6 +77,7 @@ async function saveSettings(patch) {
 }
 
 $('model').addEventListener('change', (e) => saveSettings({ model: e.target.value }));
+$('isolate').addEventListener('change', (e) => saveSettings({ isolate: e.target.checked }));
 for (const id of ['language', 'format']) {
   $(id).addEventListener('click', (e) => {
     const v = e.target.closest('button')?.dataset.v;
@@ -171,7 +175,8 @@ function render() {
     const right = document.createElement('span');
     right.className = `state ${it.stage}`;
     let label = STAGE_TEXT[it.stage] ?? it.stage;
-    if (it.stage === 'transcribing' && it.progress > 0) label += ` ${it.progress}%`;
+    const measured = ['isolating', 'transcribing'].includes(it.stage) && it.progress > 0;
+    if (measured) label += ` ${it.progress}%`;
     if (it.stage === 'done' && it.language) label += ` · ${LANG_NAME[it.language] ?? it.language}`;
     right.textContent = label;
     if (!busy) {
@@ -189,11 +194,11 @@ function render() {
     }
     li.append(name, right);
 
-    if (['loading', 'decoding', 'transcribing'].includes(it.stage)) {
+    if (['loading', 'decoding', 'isolating', 'transcribing'].includes(it.stage)) {
       const bar = document.createElement('div');
-      bar.className = 'bar' + (it.stage === 'transcribing' && it.progress > 0 ? '' : ' indeterminate');
+      bar.className = 'bar' + (measured ? '' : ' indeterminate');
       const fill = document.createElement('i');
-      if (it.stage === 'transcribing' && it.progress > 0) fill.style.width = `${it.progress}%`;
+      if (measured) fill.style.width = `${it.progress}%`;
       bar.appendChild(fill);
       li.appendChild(bar);
     }
@@ -212,7 +217,7 @@ function render() {
   $('start').disabled = !n || busy;
   $('start').textContent = busy ? 'Working…' : 'Transcribe';
   $('cancel').hidden = !busy;
-  for (const id of ['add-files', 'add-folder', 'model', 'pick-out']) $(id).disabled = busy;
+  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'isolate']) $(id).disabled = busy;
   for (const b of document.querySelectorAll('.seg button')) b.disabled = busy;
 
   renderViewer();

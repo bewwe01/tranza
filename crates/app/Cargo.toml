@@ -16,8 +16,13 @@ path = "src/main.rs"
 [features]
 # Serve the UI from the binary instead of a dev server. `cargo build` then
 # yields a self-contained exe without needing the Tauri CLI.
-default = ["custom-protocol"]
+default = ["custom-protocol", "ort-download"]
 custom-protocol = ["tauri/custom-protocol"]
+# Vocal isolation, with ONNX Runtime linked statically (ort-download) or
+# loaded from ORT_DYLIB_PATH (ort-dynamic, for local builds).
+separation = []
+ort-download = ["separation", "tranza-core/ort-download"]
+ort-dynamic = ["separation", "tranza-core/ort-dynamic"]
 vulkan = ["tranza-core/vulkan"]
 
 [build-dependencies]

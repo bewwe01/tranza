@@ -13,6 +13,8 @@ pub mod cleanup;
 pub mod export;
 pub mod language;
 pub mod models;
+#[cfg(feature = "separation")]
+pub mod separate;
 #[cfg(feature = "whisper")]
 pub mod transcribe;
 

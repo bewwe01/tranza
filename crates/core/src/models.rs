@@ -13,36 +13,50 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 
-const BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
+const WHISPER_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
+const UVR_URL: &str = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelInfo {
     /// Short id used on the command line and in settings.
     pub id: &'static str,
     pub file: &'static str,
+    /// Folder URL the file is downloaded from.
+    pub base_url: &'static str,
     /// Approximate download size in MB (shown before downloading).
     pub size_mb: u32,
     pub description: &'static str,
 }
 
 pub const MODELS: &[ModelInfo] = &[
-    ModelInfo { id: "tiny", file: "ggml-tiny-q5_1.bin", size_mb: 32, description: "Fastest, rough. Only for testing." },
-    ModelInfo { id: "base", file: "ggml-base-q5_1.bin", size_mb: 60, description: "Fast, weak on Dutch singing." },
-    ModelInfo { id: "small", file: "ggml-small-q5_1.bin", size_mb: 190, description: "Good balance. Default on phones." },
-    ModelInfo { id: "medium", file: "ggml-medium-q5_0.bin", size_mb: 540, description: "Accurate, slow on phones." },
+    ModelInfo { id: "tiny", base_url: WHISPER_URL, file: "ggml-tiny-q5_1.bin", size_mb: 32, description: "Fastest, rough. Only for testing." },
+    ModelInfo { id: "base", base_url: WHISPER_URL, file: "ggml-base-q5_1.bin", size_mb: 60, description: "Fast, weak on Dutch singing." },
+    ModelInfo { id: "small", base_url: WHISPER_URL, file: "ggml-small-q5_1.bin", size_mb: 190, description: "Good balance. Default on phones." },
+    ModelInfo { id: "medium", base_url: WHISPER_URL, file: "ggml-medium-q5_0.bin", size_mb: 540, description: "Accurate, slow on phones." },
     ModelInfo {
         id: "large-v3-turbo",
+        base_url: WHISPER_URL,
         file: "ggml-large-v3-turbo-q5_0.bin",
         size_mb: 575,
         description: "Best accuracy for its speed. Default on desktop.",
     },
     ModelInfo {
         id: "large-v3-turbo-q8",
+        base_url: WHISPER_URL,
         file: "ggml-large-v3-turbo-q8_0.bin",
         size_mb: 875,
         description: "Slightly more accurate, larger.",
     },
 ];
+
+/// The vocal isolation model (UVR MDX-Net "Kim Vocal 2"), used before Whisper.
+pub const VOCALS: ModelInfo = ModelInfo {
+    id: "vocals",
+    file: "Kim_Vocal_2.onnx",
+    base_url: UVR_URL,
+    size_mb: 67,
+    description: "Vocal isolation (MDX-Net Kim Vocal 2).",
+};
 
 /// Default model for desktops.
 pub const DEFAULT_DESKTOP: &str = "large-v3-turbo";
@@ -50,12 +64,15 @@ pub const DEFAULT_DESKTOP: &str = "large-v3-turbo";
 pub const DEFAULT_MOBILE: &str = "small";
 
 pub fn find(id: &str) -> Option<&'static ModelInfo> {
-    MODELS.iter().find(|m| m.id.eq_ignore_ascii_case(id) || m.file.eq_ignore_ascii_case(id))
+    MODELS
+        .iter()
+        .chain(std::iter::once(&VOCALS))
+        .find(|m| m.id.eq_ignore_ascii_case(id) || m.file.eq_ignore_ascii_case(id))
 }
 
 impl ModelInfo {
     pub fn url(&self) -> String {
-        format!("{BASE_URL}{}", self.file)
+        format!("{}{}", self.base_url, self.file)
     }
 
     pub fn path_in(&self, dir: &Path) -> PathBuf {
@@ -100,7 +117,9 @@ pub fn download(model: &ModelInfo, dir: &Path, cancel: &AtomicBool, progress: &m
         return Ok(dest);
     }
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let part = dest.with_extension("bin.part");
+    let mut part = dest.clone().into_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
 
     let mut response = http_agent()
         .get(&model.url())

@@ -26,6 +26,8 @@ pub struct Settings {
     /// None: write lyrics next to each audio file.
     pub out_dir: Option<String>,
     pub overwrite: bool,
+    /// Separate vocals from the music before transcribing.
+    pub isolate: bool,
 }
 
 impl Default for Settings {
@@ -36,6 +38,8 @@ impl Default for Settings {
             format: "txt".into(),
             out_dir: None,
             overwrite: true,
+            // Slow on phones without a fast NPU; the user can still turn it on.
+            isolate: cfg!(feature = "separation") && !cfg!(mobile),
         }
     }
 }
@@ -69,9 +73,14 @@ struct Engine {
     transcriber: Arc<Transcriber>,
 }
 
+#[cfg(feature = "separation")]
+type Separator = tranza_core::separate::Separator;
+
 pub struct AppState {
     settings: Mutex<Settings>,
     engine: Mutex<Option<Engine>>,
+    #[cfg(feature = "separation")]
+    separator: Mutex<Option<Arc<Separator>>>,
     cancel: Arc<AtomicBool>,
     busy: AtomicBool,
     models_dir: PathBuf,
@@ -103,12 +112,14 @@ struct Snapshot {
     models_dir: String,
     busy: bool,
     extensions: &'static [&'static str],
+    /// Whether this build includes vocal isolation.
+    can_isolate: bool,
 }
 
 #[derive(Serialize, Clone, Default)]
 struct JobEvent {
     index: usize,
-    /// queued | loading | decoding | transcribing | done | skipped | error | cancelled
+    /// queued | loading | decoding | isolating | transcribing | done | skipped | error | cancelled
     stage: &'static str,
     progress: i32,
     message: Option<String>,
@@ -137,6 +148,7 @@ fn get_state(state: State<AppState>) -> Snapshot {
         busy: state.busy.load(Ordering::Relaxed),
         settings,
         extensions: audio::SUPPORTED_EXTENSIONS,
+        can_isolate: cfg!(feature = "separation"),
     }
 }
 
@@ -275,6 +287,42 @@ fn engine_for(app: &AppHandle, state: &AppState, model_id: &str) -> anyhow::Resu
     Ok(transcriber)
 }
 
+#[cfg(feature = "separation")]
+fn separator_for(app: &AppHandle, state: &AppState) -> anyhow::Result<Arc<Separator>> {
+    let mut slot = state.separator.lock().unwrap();
+    if let Some(sep) = slot.as_ref() {
+        return Ok(sep.clone());
+    }
+    let path = ensure_model(app, state, models::VOCALS.id)?;
+    let sep = Arc::new(Separator::load(&path, 0)?);
+    *slot = Some(sep.clone());
+    Ok(sep)
+}
+
+/// Whisper input for one song: isolated vocals when enabled, else the plain mix.
+fn whisper_input(
+    app: &AppHandle,
+    state: &AppState,
+    settings: &Settings,
+    song: &audio::Decoded,
+    index: usize,
+) -> anyhow::Result<Vec<f32>> {
+    #[cfg(feature = "separation")]
+    if settings.isolate {
+        let sep = separator_for(app, state)?;
+        let mut last = -1;
+        return sep.vocals_for_whisper(song, &state.cancel, &mut |p| {
+            let pct = (p * 100.0) as i32;
+            if pct != last {
+                last = pct;
+                let _ = app.emit("job", JobEvent { index, stage: "isolating", progress: pct, ..Default::default() });
+            }
+        });
+    }
+    let _ = (app, state, settings, index);
+    song.whisper_samples()
+}
+
 fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[String]) {
     let emit = |ev: JobEvent| {
         let _ = app.emit("job", ev);
@@ -322,7 +370,8 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[St
         let started = Instant::now();
         emit(JobEvent { index, stage: "decoding", ..Default::default() });
         let result = (|| -> anyhow::Result<JobEvent> {
-            let audio = audio::load(path)?;
+            let song = audio::decode(path)?;
+            let samples = whisper_input(app, state, settings, &song, index)?;
             emit(JobEvent { index, stage: "transcribing", ..Default::default() });
             let app2 = app.clone();
             let opts = Options {
@@ -334,9 +383,9 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[St
                 })),
                 ..Options::default()
             };
-            let transcript = transcriber.transcribe(&audio.samples, &opts)?;
+            let transcript = transcriber.transcribe(&samples, &opts)?;
             let lines = cleanup::tidy(&transcript);
-            let info = SongInfo { title: audio.title.clone(), artist: audio.artist.clone() };
+            let info = SongInfo { title: song.title.clone(), artist: song.artist.clone() };
             for (format, out) in &targets {
                 if let Some(dir) = out.parent() {
                     std::fs::create_dir_all(dir)?;
@@ -375,6 +424,8 @@ pub fn run() {
             app.manage(AppState {
                 settings: Mutex::new(load_settings(&handle)),
                 engine: Mutex::new(None),
+                #[cfg(feature = "separation")]
+                separator: Mutex::new(None),
                 cancel: Arc::new(AtomicBool::new(false)),
                 busy: AtomicBool::new(false),
                 models_dir: models_dir(&handle),

@@ -35,6 +35,10 @@ const HALLUCINATIONS: &[&str] = &[
     "songtekst van een",
 ];
 
+/// Whole lines Whisper produces on silence or fade-outs. Matched exactly
+/// (ignoring case and punctuation), so a lyric that merely contains them stays.
+const HALLUCINATED_LINES: &[&str] = &["thank you", "thanks", "thank you very much", "bye", "you", "dank je", "dank u", "bedankt"];
+
 /// A line shorter than this (in words) is joined to its neighbour instead of
 /// standing alone, so "Oh, I need a win" stays one line.
 const MIN_LINE_WORDS: usize = 3;
@@ -159,6 +163,10 @@ pub fn clean_text(raw: &str) -> Option<String> {
     if HALLUCINATIONS.iter().any(|h| lower.contains(h)) {
         return None;
     }
+    let bare: String = lower.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
+    if HALLUCINATED_LINES.contains(&bare.trim()) {
+        return None;
+    }
     Some(capitalise_first(&text))
 }
 
@@ -276,6 +284,8 @@ mod tests {
     fn drops_numbers_and_prompt_echo() {
         assert_eq!(clean_text("1."), None);
         assert_eq!(clean_text("Song lyrics."), None);
+        assert_eq!(clean_text("Thank you."), None);
+        assert_eq!(clean_text("Thank you for the love").unwrap(), "Thank you for the love");
     }
 
     #[test]

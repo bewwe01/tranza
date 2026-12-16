@@ -14,6 +14,9 @@ thiserror = "2"
 symphonia = { version = "0.5", features = ["all"] }
 symphonia-adapter-libopus = "0.2"
 rubato = "0.16"
+realfft = "3"
+# Pinned: ort 2.0 is still a release candidate and its API moves between RCs.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-24"] }
 whisper-rs = "0.16"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

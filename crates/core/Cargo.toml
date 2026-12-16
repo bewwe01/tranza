@@ -1,0 +1,22 @@
+[package]
+name = "tranza-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["whisper"]
+# Off only for quick checks of the audio/text code without building whisper.cpp.
+whisper = ["dep:whisper-rs"]
+vulkan = ["whisper", "whisper-rs/vulkan"]
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+symphonia.workspace = true
+symphonia-adapter-libopus.workspace = true
+rubato.workspace = true
+whisper-rs = { workspace = true, optional = true }
+ureq.workspace = true
+rustls.workspace = true
+dirs.workspace = true

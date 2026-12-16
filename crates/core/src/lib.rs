@@ -1,0 +1,35 @@
+//! Tranza core: turn an audio file into song lyrics.
+//!
+//! Pipeline: [`audio::load`] (any common format → 16 kHz mono f32) →
+//! [`transcribe::Transcriber`] (whisper.cpp) → [`cleanup::tidy`] (drop the
+//! usual Whisper hallucinations, group lines into stanzas) → [`export`]
+//! (`.txt` or `.lrc`).
+//!
+//! Everything here is platform-neutral: the CLI, the desktop app and the
+//! Android app all call the same functions.
+
+pub mod audio;
+pub mod cleanup;
+pub mod export;
+pub mod language;
+pub mod models;
+#[cfg(feature = "whisper")]
+pub mod transcribe;
+
+pub use language::Language;
+
+/// One line of the transcript, with timings in milliseconds from the start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// The result of transcribing one song.
+#[derive(Debug, Clone, Default)]
+pub struct Transcript {
+    /// ISO 639-1 code Whisper transcribed in, e.g. `en` or `nl`.
+    pub language: String,
+    pub segments: Vec<Segment>,
+}

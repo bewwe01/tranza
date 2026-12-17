@@ -35,8 +35,11 @@ jobs:
       # Whisper's GPU backend (Vulkan) needs the SDK's headers, loader and shader
       # compiler to build. The runtime half (vulkan-1.dll) comes with every
       # NVIDIA/AMD/Intel driver; installing it here lets the smoke test start.
+      # Pinned: newer SDKs' shader optimiser rejects the shaders of the
+      # whisper.cpp version whisper-rs bundles ("RoundingModeRTE ... multiple times").
       - uses: jakoch/install-vulkan-sdk-action@v1
         with:
+          vulkan_version: 1.4.309.0
           install_runtime: true
           cache: true
           stripdown: true

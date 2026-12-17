@@ -45,8 +45,10 @@ jobs:
       # vocal isolation is built that way, and MSVC refuses to mix /MD and /MT.
       # Two builds: with GPU support (Vulkan for Whisper; DirectML for vocal
       # isolation is in both), and without Vulkan for PCs that have no Vulkan driver.
+      # A short target folder: the Vulkan shader tool's nested CMake build gets
+      # past Windows' 260-character path limit under D:\a\tranza\tranza\target.
       - name: Build with GPU support
-        run: cargo build --release --locked -p tranza-cli -p tranza-app --features tranza-cli/vulkan,tranza-app/vulkan --target-dir target/gpu
+        run: cargo build --release --locked -p tranza-cli -p tranza-app --features tranza-cli/vulkan,tranza-app/vulkan --target-dir D:\g
 
       - name: Build without Vulkan
         run: cargo build --release --locked -p tranza-app
@@ -54,20 +56,20 @@ jobs:
       - name: Smoke test
         shell: bash
         run: |
-          target/gpu/release/tranza.exe --version
-          target/gpu/release/tranza.exe models list
+          /d/g/release/tranza.exe --version
+          /d/g/release/tranza.exe models list
           # A real (silent) transcription: Vulkan starts, finds no GPU on the
           # runner and falls back to the CPU instead of crashing.
           python -c "import wave; w=wave.open('silence.wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(bytes(16000*2*3)); w.close()"
-          TRANZA_MODELS="$PWD/ci-models" target/gpu/release/tranza.exe transcribe silence.wav -m tiny --no-isolate --print
+          TRANZA_MODELS="$PWD/ci-models" /d/g/release/tranza.exe transcribe silence.wav -m tiny --no-isolate --print
 
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/gpu/release/tranza-app.exe dist/Tranza.exe
+          Copy-Item D:/g/release/tranza-app.exe dist/Tranza.exe
           Copy-Item target/release/tranza-app.exe dist/Tranza-cpu.exe
-          Copy-Item target/gpu/release/tranza.exe dist/tranza-cli.exe
+          Copy-Item D:/g/release/tranza.exe dist/tranza-cli.exe
           @"
           Tranza - song lyrics from audio, on this PC
           Built from $env:GITHUB_SHA

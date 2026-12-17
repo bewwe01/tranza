@@ -8,7 +8,7 @@ license.workspace = true
 default = ["whisper"]
 # Off only for quick checks of the audio/text code without building whisper.cpp.
 whisper = ["dep:whisper-rs"]
-vulkan = ["whisper", "whisper-rs/vulkan"]
+vulkan = ["whisper", "whisper-rs/vulkan", "dep:whisper-rs-sys"]
 # Vocal isolation (MDX-Net via ONNX Runtime). Pick how ONNX Runtime is linked:
 separation = ["dep:ort", "dep:realfft"]
 # Static prebuilt ONNX Runtime, fetched at build time (CI, release builds).
@@ -25,6 +25,8 @@ rubato.workspace = true
 realfft = { workspace = true, optional = true }
 ort = { workspace = true, optional = true }
 whisper-rs = { workspace = true, optional = true }
+# Only to list GPUs (the version whisper-rs itself uses).
+whisper-rs-sys = { version = "0.15", optional = true }
 ureq.workspace = true
 rustls.workspace = true
 dirs.workspace = true
@@ -32,3 +34,7 @@ serde.workspace = true
 serde_json.workspace = true
 md5.workspace = true
 getrandom.workspace = true
+
+# Windows ONNX Runtime builds include DirectML, which runs vocal isolation on any GPU.
+[target.'cfg(windows)'.dependencies]
+ort = { workspace = true, optional = true, features = ["directml"] }

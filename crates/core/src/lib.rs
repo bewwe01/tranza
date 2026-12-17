@@ -10,6 +10,7 @@
 
 pub mod audio;
 pub mod cleanup;
+pub mod device;
 pub mod export;
 pub mod language;
 pub mod mixed;

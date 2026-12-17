@@ -90,6 +90,21 @@ It runs on ONNX Runtime, linked statically into the exe. For a local build witho
 download, use `--no-default-features --features ort-dynamic` and point `ORT_DYLIB_PATH` at
 an `onnxruntime` library.
 
+## Speed, GPU and noise
+
+Each song goes through up to four steps: download (server songs), reading the audio,
+removing the music (vocal isolation) and Whisper. The app shows the step, the device it
+runs on, its percentage and a time estimate per song, plus overall progress for the batch.
+
+- **GPU.** `Tranza.exe` and `tranza-cli.exe` run Whisper on the graphics card through
+  Vulkan (NVIDIA, AMD and Intel drivers all include it), and vocal isolation through
+  DirectML. Both fall back to the processor when there's no usable GPU. Turn it off with the
+  **GPU** checkbox or `--no-gpu`. `Tranza-cpu.exe` is the same app built without Vulkan, for
+  PCs where `Tranza.exe` won't start.
+- **CPU usage.** **Full** uses up to 8 cores, **Balanced** half of that, **Quiet** a quarter
+  (`--cpu full|balanced|light`, or `--threads N`). Fewer cores is slower but keeps the fans
+  down; with a working GPU the processor does little either way.
+
 ## How it works
 
 `crates/core`: decode (Symphonia + libopus) → vocal isolation (MDX-Net, ONNX Runtime)

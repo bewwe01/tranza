@@ -42,6 +42,23 @@
           </label>
         </div>
 
+        <div class="field" id="gpu-row">
+          <span>GPU</span>
+          <label class="toggle">
+            <input type="checkbox" id="gpu" />
+            <span>Use graphics card <em class="muted" id="gpu-name"></em></span>
+          </label>
+        </div>
+
+        <div class="field">
+          <span>CPU</span>
+          <div class="seg" id="cpu" title="How many processor cores to use. Fewer is slower but keeps the PC quieter and usable.">
+            <button data-v="full">Full</button>
+            <button data-v="balanced">Balanced</button>
+            <button data-v="light">Quiet</button>
+          </div>
+        </div>
+
         <div class="field">
           <span>Save as</span>
           <div class="seg" id="format">
@@ -121,7 +138,10 @@
       </div>
 
       <footer class="actions">
-        <div id="status" class="status"></div>
+        <div class="status-box">
+          <div id="status" class="status"></div>
+          <div id="overall" class="bar" hidden><i></i></div>
+        </div>
         <button id="cancel" class="secondary" hidden>Cancel</button>
         <button id="start" class="primary" disabled>Transcribe</button>
       </footer>

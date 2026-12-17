@@ -13,6 +13,8 @@ default = ["ort-download"]
 separation = []
 ort-download = ["separation", "tranza-core/ort-download"]
 ort-dynamic = ["separation", "tranza-core/ort-dynamic"]
+# Whisper on the GPU through Vulkan (needs the Vulkan SDK to build).
+vulkan = ["tranza-core/vulkan"]
 
 [dependencies]
 tranza-core = { path = "../core" }

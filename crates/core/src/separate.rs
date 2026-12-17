@@ -10,11 +10,12 @@
 //! chunks, each turned into a 7680-point STFT (first 3072 bins, 256 frames),
 //! passed through the network, and turned back into audio.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::TensorRef;
 use realfft::num_complex::Complex32;
@@ -40,6 +41,9 @@ const GEN: usize = CHUNK - 2 * TRIM;
 pub struct Separator {
     session: Mutex<Session>,
     tf: Transforms,
+    model_path: PathBuf,
+    threads: usize,
+    on_gpu: AtomicBool,
 }
 
 /// The STFT/ISTFT pair the model expects, kept apart from the model so it can be tested alone.
@@ -50,8 +54,10 @@ struct Transforms {
 }
 
 impl Separator {
-    /// Load the ONNX model. `threads` = 0 picks a sensible default.
-    pub fn load(model_path: &Path, threads: usize) -> Result<Self> {
+    /// Load the ONNX model. `threads` = 0 picks a sensible default. With
+    /// `use_gpu`, run on the graphics card where this build can (DirectML on
+    /// Windows) and fall back to the CPU when that fails.
+    pub fn load(model_path: &Path, threads: usize, use_gpu: bool) -> Result<Self> {
         if !model_path.is_file() {
             bail!("vocal isolation model not found: {}", model_path.display());
         }
@@ -63,18 +69,44 @@ impl Separator {
                 .unwrap_or(4)
                 .min(8)
         };
-        let env = ort::init()
-            .with_name("tranza")
-            .build()
-            .map_err(|e| anyhow!("ONNX Runtime: {e}"))?;
-        let session = Session::builder(&env)
-            .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
-            .and_then(|mut b| b.commit_from_file(model_path))
-            .map_err(|e| anyhow!("cannot load {}: {e}", model_path.display()))?;
+        let gpu_session = if use_gpu {
+            gpu_session(model_path, threads)
+        } else {
+            None
+        };
+        let on_gpu = gpu_session.is_some();
+        let session = match gpu_session {
+            Some(s) => s,
+            None => cpu_session(model_path, threads)?,
+        };
         Ok(Separator {
             session: Mutex::new(session),
             tf: Transforms::new(),
+            model_path: model_path.to_path_buf(),
+            threads,
+            on_gpu: AtomicBool::new(on_gpu),
         })
+    }
+
+    /// Whether isolation currently runs on the GPU.
+    pub fn uses_gpu(&self) -> bool {
+        self.on_gpu.load(Ordering::Relaxed)
+    }
+
+    /// Run the model on one chunk. If the GPU fails, switch to the CPU for good
+    /// and try again, so a driver problem costs speed, not the song.
+    fn run_chunk(&self, input: &[f32]) -> Result<Vec<f32>> {
+        let mut session = self.session.lock().unwrap();
+        match run_session(&mut session, input) {
+            Ok(out) => Ok(out),
+            Err(e) if self.on_gpu.load(Ordering::Relaxed) => {
+                eprintln!("vocal isolation: GPU failed ({e}), continuing on the CPU");
+                *session = cpu_session(&self.model_path, self.threads)?;
+                self.on_gpu.store(false, Ordering::Relaxed);
+                run_session(&mut session, input)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Isolate the vocals of a decoded song and return them as Whisper input
@@ -127,18 +159,7 @@ impl Separator {
             self.tf
                 .spectrum_into(&pr[start..start + CHUNK], &mut input[2 * DIM_F * DIM_T..]);
 
-            let output = {
-                let mut session = self.session.lock().unwrap();
-                let tensor = TensorRef::from_array_view(([1usize, 4, DIM_F, DIM_T], &input[..]))
-                    .map_err(|e| anyhow!("separation input: {e}"))?;
-                let outputs = session
-                    .run(ort::inputs![tensor])
-                    .map_err(|e| anyhow!("separation: {e}"))?;
-                let (_, data) = outputs[0]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| anyhow!("separation output: {e}"))?;
-                data.to_vec()
-            };
+            let output = self.run_chunk(&input)?;
 
             let half = 2 * DIM_F * DIM_T;
             out_l.extend_from_slice(&self.tf.audio_from(&output[..half])[TRIM..CHUNK - TRIM]);
@@ -149,6 +170,69 @@ impl Separator {
         out_r.truncate(n);
         Ok((out_l, out_r))
     }
+}
+
+fn run_session(session: &mut Session, input: &[f32]) -> Result<Vec<f32>> {
+    let tensor = TensorRef::from_array_view(([1usize, 4, DIM_F, DIM_T], input))
+        .map_err(|e| anyhow!("separation input: {e}"))?;
+    let outputs = session
+        .run(ort::inputs![tensor])
+        .map_err(|e| anyhow!("separation: {e}"))?;
+    let (_, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| anyhow!("separation output: {e}"))?;
+    Ok(data.to_vec())
+}
+
+/// ONNX Runtime allows one environment per process, and it can't be rebuilt
+/// once dropped, so keep it for good: the separator is reloaded when the GPU
+/// or CPU settings change.
+fn environment() -> Result<&'static Environment> {
+    static ENV: OnceLock<Environment> = OnceLock::new();
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init()
+        .with_name("tranza")
+        .build()
+        .map_err(|e| anyhow!("ONNX Runtime: {e}"))?;
+    Ok(ENV.get_or_init(|| env))
+}
+
+fn cpu_session(model_path: &Path, threads: usize) -> Result<Session> {
+    Session::builder(environment()?)
+        .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
+        .and_then(|mut b| b.commit_from_file(model_path))
+        .map_err(|e| anyhow!("cannot load {}: {e}", model_path.display()))
+}
+
+/// A DirectML session on the default GPU, or `None` when there is none.
+#[cfg(windows)]
+fn gpu_session(model_path: &Path, threads: usize) -> Option<Session> {
+    use ort::ep::DirectML;
+    // DirectML needs sequential execution without memory patterns.
+    let env = environment().ok()?;
+    let result = Session::builder(env)
+        .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
+        .and_then(|b| b.with_memory_pattern(false).map_err(Into::into))
+        .and_then(|b| b.with_parallel_execution(false).map_err(Into::into))
+        .and_then(|b| {
+            b.with_execution_providers([DirectML::default().build().error_on_failure()])
+                .map_err(Into::into)
+        })
+        .and_then(|mut b| b.commit_from_file(model_path));
+    match result {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("vocal isolation: no GPU ({e}), using the CPU");
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn gpu_session(_model_path: &Path, _threads: usize) -> Option<Session> {
+    None
 }
 
 impl Transforms {

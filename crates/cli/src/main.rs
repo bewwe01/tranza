@@ -8,6 +8,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
+use tranza_core::device::CpuUsage;
 use tranza_core::export::{self, Format, SongInfo};
 use tranza_core::transcribe::{Options, Transcriber};
 use tranza_core::{audio, cleanup, models, Language};
@@ -68,15 +69,19 @@ struct TranscribeArgs {
     /// Overwrite existing lyric files.
     #[arg(long)]
     overwrite: bool,
-    /// CPU threads (0 = automatic).
-    #[arg(short, long, default_value_t = 0)]
-    threads: usize,
+    /// How much of the CPU to use: full, balanced (half) or light (a quarter).
+    /// Lower is slower but keeps the PC quieter.
+    #[arg(long, default_value = "full")]
+    cpu: CpuUsage,
+    /// Exact number of CPU threads (overrides --cpu).
+    #[arg(short, long)]
+    threads: Option<usize>,
     /// Beam width; 1 is faster, 5 is more accurate.
     #[arg(long, default_value_t = 5)]
     beam: u32,
-    /// Use the GPU if this build supports one.
+    /// Don't use the graphics card, even in a GPU build.
     #[arg(long)]
-    gpu: bool,
+    no_gpu: bool,
     /// Skip vocal isolation (faster, less accurate on busy mixes).
     #[arg(long)]
     no_isolate: bool,
@@ -86,6 +91,18 @@ struct TranscribeArgs {
     /// Print the lyrics to the terminal too.
     #[arg(long)]
     print: bool,
+}
+
+fn threads_text(n: usize) -> String {
+    format!("{n} thread{}", if n == 1 { "" } else { "s" })
+}
+
+impl TranscribeArgs {
+    fn thread_count(&self) -> usize {
+        self.threads
+            .filter(|&t| t > 0)
+            .unwrap_or_else(|| self.cpu.threads())
+    }
 }
 
 fn main() {
@@ -211,7 +228,21 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
     let model_path = resolve_model(&args.model)?;
     let separator = load_separator(&args)?;
     eprintln!("Loading model {}", model_path.display());
-    let transcriber = Transcriber::load(&model_path, args.gpu)?;
+    let use_gpu = !args.no_gpu;
+    match tranza_core::device::gpu_name().filter(|_| use_gpu) {
+        Some(gpu) => eprintln!("Whisper runs on the GPU: {gpu}"),
+        None if use_gpu && tranza_core::device::GPU_BUILD => {
+            eprintln!(
+                "No usable GPU found; Whisper runs on the CPU ({})",
+                threads_text(args.thread_count())
+            )
+        }
+        None => eprintln!(
+            "Whisper runs on the CPU ({})",
+            threads_text(args.thread_count())
+        ),
+    }
+    let transcriber = Transcriber::load(&model_path, use_gpu)?;
 
     let mut failures = 0;
     for (i, file) in files.iter().enumerate() {
@@ -259,7 +290,11 @@ fn load_separator(args: &TranscribeArgs) -> Result<Option<Separator>> {
         return Ok(None);
     }
     let path = download(&models::VOCALS)?;
-    Ok(Some(Separator::load(&path, args.threads)?))
+    let sep = Separator::load(&path, args.thread_count(), !args.no_gpu)?;
+    if sep.uses_gpu() {
+        eprintln!("Vocal isolation runs on the GPU");
+    }
+    Ok(Some(sep))
 }
 
 #[cfg(not(feature = "separation"))]
@@ -310,7 +345,7 @@ fn transcribe_one(
     let progress_bar = bar.clone();
     let opts = Options {
         language: args.language.clone(),
-        threads: args.threads,
+        threads: args.thread_count(),
         beam_size: args.beam,
         lyrics_prompt: args.prompt,
         progress: Some(Arc::new(move |p| {

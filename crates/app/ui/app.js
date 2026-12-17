@@ -22,8 +22,107 @@ let serverOutDir = '';
 let selected = -1;
 let busy = false;
 let download = null; // { model, done, total }
+// Fixed when a batch starts, so progress matches the settings it runs with.
+let run = { isolate: false, mixed: false, started: 0 };
+let canIsolate = false;
+
+// Rough share of a song's time per step, for the overall percentage.
+const STEP_WEIGHT = { downloading: 8, decoding: 2, isolating: 45, transcribing: 45 };
+const ACTIVE = ['loading', 'downloading', 'decoding', 'isolating', 'transcribing'];
+const FINISHED = ['done', 'skipped', 'error', 'cancelled'];
+
+function stepsFor(it) {
+  const steps = [];
+  if (it.kind === 'server') steps.push('downloading');
+  steps.push('decoding');
+  if (run.isolate) steps.push('isolating');
+  steps.push('transcribing');
+  return steps;
+}
+
+// 0..1: how far along this song is, across all its steps.
+function songFraction(it) {
+  if (FINISHED.includes(it.stage)) return 1;
+  const steps = stepsFor(it);
+  const i = steps.indexOf(it.stage);
+  if (i < 0) return 0;
+  const total = steps.reduce((t, s) => t + STEP_WEIGHT[s], 0);
+  const before = steps.slice(0, i).reduce((t, s) => t + STEP_WEIGHT[s], 0);
+  return (before + (STEP_WEIGHT[it.stage] * (it.progress || 0)) / 100) / total;
+}
+
+function duration(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+// A song's length in seconds: measured once decoded, from the server's
+// listing for server songs, else the average of the songs we do know.
+function songLength(it, known) {
+  return it.audioSeconds || it.song?.duration || known || 180;
+}
+
+// 0..1 across the batch, with long songs counting for more than short ones.
+function batchFraction() {
+  const lengths = batch.map((i) => i.audioSeconds || i.song?.duration).filter(Boolean);
+  const avg = lengths.length ? lengths.reduce((a, b) => a + b, 0) / lengths.length : 0;
+  let total = 0, done = 0;
+  for (const it of batch) {
+    const len = songLength(it, avg);
+    total += len;
+    done += len * songFraction(it);
+  }
+  return total ? done / total : 0;
+}
+
+// "about 2 min left", once there is enough progress to guess from.
+function timeLeft(elapsedMs, fraction) {
+  if (fraction < 0.03 || elapsedMs < 4000) return '';
+  const left = (elapsedMs * (1 - fraction)) / fraction / 1000;
+  if (left < 5) return 'almost done';
+  if (left < 60) return `about ${Math.ceil(left / 5) * 5} s left`;
+  return `about ${Math.round(left / 60)} min left`;
+}
+
+// The line under a working song: step, what it does, where, time left.
+function detailLine(it) {
+  if (download) return `Downloading the ${download.model} model first, see below`;
+  if (it.stage === 'loading') return it.message || 'Loading the speech model…';
+  if (it.stage === 'queued') return '';
+  const steps = stepsFor(it);
+  const i = steps.indexOf(it.stage);
+  const parts = [];
+  if (i >= 0) parts.push(`Step ${i + 1} of ${steps.length}`);
+  const what = {
+    downloading: 'Downloading from the server',
+    decoding: 'Reading the audio',
+    isolating: 'Removing the music',
+    transcribing: 'Listening for lyrics',
+  }[it.stage];
+  if (what) parts.push(what);
+  if (it.stage === 'transcribing' && run.mixed) {
+    parts.push((it.progress || 0) < 50 ? 'Dutch pass (1 of 2)' : 'English pass (2 of 2)');
+  }
+  if (it.detail) parts.push(it.detail);
+  if (it.stageStart && it.progress > 0 && it.progress < 100) {
+    const left = timeLeft(Date.now() - it.stageStart, it.progress / 100);
+    if (left) parts.push(left === 'almost done' ? 'step almost done' : `step: ${left.replace('about ', '~')}`);
+  }
+  return parts.join(' · ');
+}
 
 // ---------------------------------------------------------------- init
+
+// What the graphics card does in this build, in words.
+function renderGpu(gpu) {
+  $('gpu-row').hidden = !gpu.whisper && !gpu.isolation;
+  let note;
+  if (gpu.name) note = `— ${gpu.name}`;
+  else if (gpu.whisper && gpu.isolation) note = '— no Vulkan GPU found for Whisper; vocal isolation can still use it';
+  else if (gpu.whisper) note = '— no GPU found, runs on the processor';
+  else note = '— for vocal isolation';
+  $('gpu-name').textContent = note;
+}
 
 async function init() {
   const snap = await invoke('get_state');
@@ -32,6 +131,8 @@ async function init() {
   extensions = snap.extensions;
   busy = snap.busy;
   $('isolate-row').hidden = !snap.can_isolate;
+  canIsolate = snap.can_isolate;
+  renderGpu(snap.gpu);
   serverOutDir = snap.server_out_dir;
   $('formats').textContent = 'mp3, flac, wav, ogg, opus, m4a and more';
   renderSettings();
@@ -77,10 +178,11 @@ function renderSettings() {
   }
   sel.value = settings.model;
   sel.title = models.find((m) => m.id === settings.model)?.description ?? '';
-  for (const id of ['language', 'format']) {
+  for (const id of ['language', 'format', 'cpu']) {
     for (const b of $(id).querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === settings[id]);
   }
   $('isolate').checked = !!settings.isolate;
+  $('gpu').checked = !!settings.gpu;
   $('reset-out').hidden = !settings.out_dir;
   renderOutDir();
 }
@@ -104,7 +206,8 @@ async function saveSettings(patch) {
 
 $('model').addEventListener('change', (e) => saveSettings({ model: e.target.value }));
 $('isolate').addEventListener('change', (e) => saveSettings({ isolate: e.target.checked }));
-for (const id of ['language', 'format']) {
+$('gpu').addEventListener('change', (e) => saveSettings({ gpu: e.target.checked }));
+for (const id of ['language', 'format', 'cpu']) {
   $(id).addEventListener('click', (e) => {
     const v = e.target.closest('button')?.dataset.v;
     if (v) saveSettings({ [id]: v });
@@ -159,14 +262,15 @@ $('clear').addEventListener('click', () => { items = []; selected = -1; render()
 $('start').addEventListener('click', async () => {
   // Re-run everything that isn't finished; finished songs are kept as they are.
   const todo = items.filter((i) => !['done', 'skipped'].includes(i.stage));
-  const run = todo.length ? todo : items;
-  for (const i of run) Object.assign(i, { stage: 'queued', progress: 0, message: null });
-  batch = run;
+  const jobs = todo.length ? todo : items;
+  for (const i of jobs) Object.assign(i, { stage: 'queued', progress: 0, message: null, detail: null, stageStart: 0 });
+  batch = jobs;
+  startRun();
   busy = true;
   render();
   try {
     await invoke('transcribe', {
-      items: run.map((i) => (i.kind === 'server' ? { kind: 'server', song: i.song } : { kind: 'file', path: i.path })),
+      items: jobs.map((i) => (i.kind === 'server' ? { kind: 'server', song: i.song } : { kind: 'file', path: i.path })),
     });
   } catch (e) {
     busy = false;
@@ -176,13 +280,26 @@ $('start').addEventListener('click', async () => {
 });
 $('cancel').addEventListener('click', () => invoke('cancel'));
 
+function startRun() {
+  run = { isolate: canIsolate && !!settings.isolate, mixed: settings.language === 'mixed', started: Date.now() };
+}
+
+// Elapsed time and estimates move even between progress events.
+setInterval(() => { if (busy) render(); }, 1000);
+
 let batch = [];
 function onJob(ev) {
   const item = batch[ev.index];
   if (!item) return;
   // A "loading" event concerns the whole batch: show it on the first song only.
+  if (item.stage !== ev.stage) {
+    item.stageStart = Date.now();
+    item.detail = null;
+  }
   item.stage = ev.stage;
   item.progress = ev.progress ?? 0;
+  if (ev.detail) item.detail = ev.detail;
+  if (ev.audio_seconds) item.audioSeconds = ev.audio_seconds;
   if (ev.message !== undefined) item.message = ev.message;
   if (ev.lyrics != null) item.lyrics = ev.lyrics;
   if (ev.language) item.language = ev.language;
@@ -220,8 +337,8 @@ function render() {
     const right = document.createElement('span');
     right.className = `state ${it.stage}`;
     let label = STAGE_TEXT[it.stage] ?? it.stage;
-    const measured = ['downloading', 'isolating', 'transcribing'].includes(it.stage) && it.progress > 0;
-    if (measured) label += ` ${it.progress}%`;
+    const measured = ['downloading', 'isolating', 'transcribing'].includes(it.stage);
+    if (measured) label += ` ${it.progress || 0}%`;
     if (it.stage === 'done' && it.language) label += ` · ${LANG_NAME[it.language] ?? it.language}`;
     right.textContent = label;
     if (!busy) {
@@ -240,11 +357,19 @@ function render() {
     }
     li.append(name, right);
 
-    if (['loading', 'downloading', 'decoding', 'isolating', 'transcribing'].includes(it.stage)) {
+    if (ACTIVE.includes(it.stage)) {
+      const line = detailLine(it);
+      if (line) {
+        const d = document.createElement('div');
+        d.className = 'detail';
+        d.textContent = line;
+        d.title = line;
+        li.appendChild(d);
+      }
       const bar = document.createElement('div');
       bar.className = 'bar' + (measured ? '' : ' indeterminate');
       const fill = document.createElement('i');
-      if (measured) fill.style.width = `${it.progress}%`;
+      if (measured) fill.style.width = `${it.progress || 0}%`;
       bar.appendChild(fill);
       li.appendChild(bar);
     }
@@ -263,7 +388,7 @@ function render() {
   $('start').disabled = !n || busy;
   $('start').textContent = busy ? 'Working…' : 'Transcribe';
   $('cancel').hidden = !busy;
-  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'isolate', 'add-all']) $(id).disabled = busy;
+  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'isolate', 'gpu', 'add-all']) $(id).disabled = busy;
   for (const b of document.querySelectorAll('.seg button')) b.disabled = busy;
 
   renderViewer();
@@ -292,12 +417,25 @@ function renderStatus() {
   if (download) {
     const mb = (b) => (b / 1e6).toFixed(0);
     const pct = download.total ? ` (${Math.floor((download.done / download.total) * 100)}%)` : '';
-    $('status').textContent = `Downloading model ${download.model}: ${mb(download.done)}${download.total ? ' / ' + mb(download.total) : ''} MB${pct}`;
+    $('status').textContent = `Downloading model ${download.model} (first time only): ${mb(download.done)}${download.total ? ' / ' + mb(download.total) : ''} MB${pct}`;
+    $('overall').hidden = !download.total;
+    if (download.total) $('overall').firstElementChild.style.width = `${(download.done / download.total) * 100}%`;
     return;
   }
-  if (busy) {
-    const done = batch.filter((i) => ['done', 'skipped', 'error', 'cancelled'].includes(i.stage)).length;
-    $('status').textContent = `${done} of ${batch.length} finished`;
+  $('overall').hidden = !busy;
+  if (busy && batch.length) {
+    const fraction = batchFraction();
+    const pct = Math.floor(fraction * 100);
+    $('overall').firstElementChild.style.width = `${pct}%`;
+    const current = batch.findIndex((i) => !FINISHED.includes(i.stage));
+    const elapsed = Date.now() - run.started;
+    const parts = [
+      batch.length > 1 ? `Song ${current < 0 ? batch.length : current + 1} of ${batch.length}` : null,
+      `${pct}% overall`,
+      `${duration(elapsed)} elapsed`,
+      timeLeft(elapsed, fraction) || null,
+    ];
+    $('status').textContent = parts.filter(Boolean).join(' · ');
     return;
   }
   $('status').textContent = statusText;

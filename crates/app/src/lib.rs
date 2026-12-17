@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tranza_core::device::{self, CpuUsage};
 use tranza_core::export::{self, Format, SongInfo};
 use tranza_core::subsonic::{self, Credentials, Server, Song};
 use tranza_core::transcribe::{Options, Transcriber};
@@ -31,6 +32,10 @@ pub struct Settings {
     pub isolate: bool,
     /// Navidrome/Subsonic sign-in (salted token, never the password).
     pub server: Option<Credentials>,
+    /// How many CPU cores to use.
+    pub cpu: CpuUsage,
+    /// Use the graphics card where this build can.
+    pub gpu: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +54,8 @@ impl Default for Settings {
             // Slow on phones without a fast NPU; the user can still turn it on.
             isolate: cfg!(feature = "separation") && !cfg!(mobile),
             server: None,
+            cpu: CpuUsage::Full,
+            gpu: true,
         }
     }
 }
@@ -82,6 +89,7 @@ fn load_settings(app: &AppHandle) -> Settings {
 
 struct Engine {
     model_path: PathBuf,
+    gpu: bool,
     transcriber: Arc<Transcriber>,
 }
 
@@ -92,7 +100,8 @@ pub struct AppState {
     settings: Mutex<Settings>,
     engine: Mutex<Option<Engine>>,
     #[cfg(feature = "separation")]
-    separator: Mutex<Option<Arc<Separator>>>,
+    /// Keyed by (threads, gpu): both are fixed when the model loads.
+    separator: Mutex<Option<((usize, bool), Arc<Separator>)>>,
     cancel: Arc<AtomicBool>,
     busy: AtomicBool,
     models_dir: PathBuf,
@@ -131,6 +140,28 @@ struct Snapshot {
     can_isolate: bool,
     /// Where lyrics of server songs go when no folder is chosen.
     server_out_dir: String,
+    /// What can run on the graphics card in this build, and the card found.
+    gpu: GpuInfo,
+}
+
+#[derive(Serialize, Clone)]
+struct GpuInfo {
+    /// Whisper can use a GPU (Vulkan build).
+    whisper: bool,
+    /// Vocal isolation can use a GPU (DirectML, Windows).
+    isolation: bool,
+    /// The card Whisper found, if any.
+    name: Option<String>,
+}
+
+fn gpu_info() -> GpuInfo {
+    // Looking for the card starts Vulkan, so do it once.
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    GpuInfo {
+        whisper: device::GPU_BUILD,
+        isolation: cfg!(all(windows, feature = "separation")),
+        name: NAME.get_or_init(device::gpu_name).clone(),
+    }
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -139,6 +170,10 @@ struct JobEvent {
     /// queued | loading | downloading | decoding | isolating | transcribing | done | skipped | error | cancelled
     stage: &'static str,
     progress: i32,
+    /// What the step is doing right now, e.g. "on the graphics card" or "12 of 31 MB".
+    detail: Option<String>,
+    /// Length of the song once it is decoded, for the overall time estimate.
+    audio_seconds: Option<f64>,
     message: Option<String>,
     lyrics: Option<String>,
     language: Option<String>,
@@ -167,6 +202,7 @@ fn get_state(state: State<AppState>) -> Snapshot {
         extensions: audio::SUPPORTED_EXTENSIONS,
         can_isolate: cfg!(feature = "separation"),
         server_out_dir: server_out_dir(None).display().to_string(),
+        gpu: gpu_info(),
     }
 }
 
@@ -456,34 +492,44 @@ fn ensure_model(app: &AppHandle, state: &AppState, id: &str) -> anyhow::Result<P
 fn engine_for(
     app: &AppHandle,
     state: &AppState,
-    model_id: &str,
+    settings: &Settings,
 ) -> anyhow::Result<Arc<Transcriber>> {
-    let path = ensure_model(app, state, model_id)?;
+    let path = ensure_model(app, state, &settings.model)?;
+    let gpu = settings.gpu && device::GPU_BUILD;
     let mut engine = state.engine.lock().unwrap();
     if let Some(e) = engine.as_ref() {
-        if e.model_path == path {
+        if e.model_path == path && e.gpu == gpu {
             return Ok(e.transcriber.clone());
         }
     }
     // Free the old model before loading the next one; large ones are ~1 GB in memory.
     *engine = None;
-    let transcriber = Arc::new(Transcriber::load(&path, cfg!(feature = "vulkan"))?);
+    let transcriber = Arc::new(Transcriber::load(&path, gpu)?);
     *engine = Some(Engine {
         model_path: path,
+        gpu,
         transcriber: transcriber.clone(),
     });
     Ok(transcriber)
 }
 
 #[cfg(feature = "separation")]
-fn separator_for(app: &AppHandle, state: &AppState) -> anyhow::Result<Arc<Separator>> {
+fn separator_for(
+    app: &AppHandle,
+    state: &AppState,
+    settings: &Settings,
+) -> anyhow::Result<Arc<Separator>> {
+    let key = (settings.cpu.threads(), settings.gpu);
     let mut slot = state.separator.lock().unwrap();
-    if let Some(sep) = slot.as_ref() {
-        return Ok(sep.clone());
+    if let Some((k, sep)) = slot.as_ref() {
+        if *k == key {
+            return Ok(sep.clone());
+        }
     }
+    *slot = None;
     let path = ensure_model(app, state, models::VOCALS.id)?;
-    let sep = Arc::new(Separator::load(&path, 0)?);
-    *slot = Some(sep.clone());
+    let sep = Arc::new(Separator::load(&path, key.0, key.1)?);
+    *slot = Some((key, sep.clone()));
     Ok(sep)
 }
 
@@ -497,7 +543,12 @@ fn whisper_input(
 ) -> anyhow::Result<Vec<f32>> {
     #[cfg(feature = "separation")]
     if settings.isolate {
-        let sep = separator_for(app, state)?;
+        let sep = separator_for(app, state, settings)?;
+        let detail = if sep.uses_gpu() {
+            "on the graphics card".to_string()
+        } else {
+            cpu_detail(settings)
+        };
         let mut last = -1;
         return sep.vocals_for_whisper(song, &state.cancel, &mut |p| {
             let pct = (p * 100.0) as i32;
@@ -509,6 +560,8 @@ fn whisper_input(
                         index,
                         stage: "isolating",
                         progress: pct,
+                        detail: Some(detail.clone()),
+                        audio_seconds: Some(song.duration_secs()),
                         ..Default::default()
                     },
                 );
@@ -517,6 +570,26 @@ fn whisper_input(
     }
     let _ = (app, state, settings, index);
     song.whisper_samples()
+}
+
+fn cpu_detail(settings: &Settings) -> String {
+    let n = settings.cpu.threads();
+    format!("on {n} CPU core{}", if n == 1 { "" } else { "s" })
+}
+
+/// Where Whisper runs, for the progress line.
+fn whisper_detail(settings: &Settings) -> String {
+    match gpu_info()
+        .name
+        .filter(|_| settings.gpu && device::GPU_BUILD)
+    {
+        Some(name) => format!("on {name}"),
+        None => cpu_detail(settings),
+    }
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1e6)
 }
 
 fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[Item]) {
@@ -531,7 +604,7 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
         message: Some("Loading model…".into()),
         ..Default::default()
     });
-    let transcriber = match engine_for(app, state, &settings.model) {
+    let transcriber = match engine_for(app, state, settings) {
         Ok(t) => t,
         Err(e) => {
             let stage = if cancelled() { "cancelled" } else { "error" };
@@ -620,12 +693,25 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                         &state.cancel,
                         &mut |done, total| {
                             let pct = total.map(|t| (done * 100 / t.max(1)) as i32).unwrap_or(0);
-                            if pct != last {
-                                last = pct;
+                            // Without a size, report every ~half megabyte instead.
+                            let tick = if total.is_some() {
+                                pct
+                            } else {
+                                (done / 500_000) as i32
+                            };
+                            if tick != last {
+                                last = tick;
+                                let detail = match total {
+                                    Some(t) => {
+                                        format!("{} of {} MB", megabytes(done), megabytes(t))
+                                    }
+                                    None => format!("{} MB", megabytes(done)),
+                                };
                                 emit(JobEvent {
                                     index,
                                     stage: "downloading",
                                     progress: pct,
+                                    detail: Some(detail),
                                     ..Default::default()
                                 });
                             }
@@ -646,14 +732,18 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
             });
             let song = audio::decode(&path)?;
             let samples = whisper_input(app, state, settings, &song, index)?;
+            let detail = whisper_detail(settings);
             emit(JobEvent {
                 index,
                 stage: "transcribing",
+                detail: Some(detail.clone()),
+                audio_seconds: Some(song.duration_secs()),
                 ..Default::default()
             });
             let app2 = app.clone();
             let opts = Options {
                 language: language.clone(),
+                threads: settings.cpu.threads(),
                 beam_size: if cfg!(mobile) { 1 } else { 5 },
                 cancel: state.cancel.clone(),
                 progress: Some(Arc::new(move |p| {
@@ -663,6 +753,7 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                             index,
                             stage: "transcribing",
                             progress: p,
+                            detail: Some(detail.clone()),
                             ..Default::default()
                         },
                     );
@@ -696,6 +787,8 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                     .collect(),
                 message: lines.is_empty().then(|| "No vocals recognised".to_string()),
                 seconds: Some(started.elapsed().as_secs_f64()),
+                detail: None,
+                audio_seconds: Some(song.duration_secs()),
             })
         })();
 

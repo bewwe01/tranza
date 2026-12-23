@@ -33,6 +33,15 @@ name next to it (so it also re-times an `.lrc` whose times are off). Your words 
 they are; section labels such as `[Chorus]` are left out. For the best result the text
 should match what is sung, including repeated choruses.
 
+### Convert lyrics files for Genius
+
+Switch **Mode** to **Convert** to turn `.lrc` or `.txt` files you already have into texts to
+paste into [Genius](#genius), without the songs. Add files or a whole folder and press
+**Convert**: `Song.lrc` gives `Song.genius.txt` next to it, or in the folder you choose. Labels
+in the file such as `[Verse 1: Name]` or `Refrein:` are kept (with Genius's names for the
+parts); without them the parts are worked out from what repeats. If a folder has both an
+`.lrc` and a `.txt` of a song, the `.lrc` is used.
+
 ### Navidrome
 
 The **Navidrome** tab signs in to a Navidrome server, or any Subsonic-compatible one
@@ -70,6 +79,10 @@ tranza transcribe song.flac -f lrc --genius
 # Time lyrics you already have (tags, song.txt, or --lyrics) into song.lrc
 tranza sync song.flac
 tranza sync song.flac --lyrics words.txt
+
+# Turn lyrics files into texts for Genius (song.genius.txt)
+tranza convert song.lrc
+tranza convert ~/Music/Album -o genius
 
 # Pick a smaller model on a slow machine
 tranza transcribe song.mp3 -m small

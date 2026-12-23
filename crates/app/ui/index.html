@@ -24,6 +24,7 @@
           <div class="seg" id="mode">
             <button data-v="transcribe" title="Write down the lyrics from the audio.">Transcribe</button>
             <button data-v="sync" title="You already have the lyrics (pasted, in the song's tags, or a .txt next to it): Tranza times every line into an .lrc.">Sync my lyrics</button>
+            <button data-v="convert" title="Turn .lrc or .txt lyrics files into texts for Genius. No audio needed.">Convert</button>
           </div>
         </div>
 
@@ -58,7 +59,7 @@
           </label>
         </div>
 
-        <div class="field">
+        <div class="field" id="cpu-row">
           <span>CPU</span>
           <div class="seg" id="cpu" title="How many processor cores to use. Fewer is slower but keeps the PC quieter and usable.">
             <button data-v="full">Full</button>
@@ -112,7 +113,7 @@
       <div id="tab-files">
         <div id="drop" class="drop">
           <div class="drop-text">
-            <strong>Drop songs or folders here</strong>
+            <strong id="drop-title">Drop songs or folders here</strong>
             <span id="formats"></span>
           </div>
           <div class="drop-actions">

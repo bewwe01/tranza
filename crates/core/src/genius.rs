@@ -81,6 +81,42 @@ pub fn render(lines: &[Line], info: &SongInfo, language: &str, own_stanzas: bool
     parts.join("\n\n") + "\n"
 }
 
+/// Like [`render`], for lyrics that come with their own part names. Headers
+/// are used as they are; the lines get the same treatment.
+pub fn render_labelled(parts: &[(String, Vec<String>)], info: &SongInfo, language: &str) -> String {
+    let lines: Vec<Line> = parts
+        .iter()
+        .flat_map(|(_, lines)| lines)
+        .map(|text| Line {
+            start_ms: 0,
+            end_ms: 0,
+            text: text.clone(),
+            new_stanza: false,
+        })
+        .collect();
+    let language = if language.is_empty() {
+        guess_language(&lines)
+    } else {
+        language
+    };
+    let mut out: Vec<String> = Vec::new();
+    let has_title = parts
+        .first()
+        .is_some_and(|(name, _)| name.to_lowercase().starts_with("songtekst van"));
+    if language.starts_with("nl") && !has_title {
+        out.extend(dutch_title(info));
+    }
+    for (name, lines) in parts {
+        let mut text = format!("[{}]", straight_quotes(name));
+        for line in lines {
+            text.push('\n');
+            text.push_str(&format_line(line, language));
+        }
+        out.push(text);
+    }
+    out.join("\n\n") + "\n"
+}
+
 /// `[Songtekst van "Title" ft. A & B]`, the first line of Dutch pages.
 fn dutch_title(info: &SongInfo) -> Option<String> {
     let title = straight_quotes(info.title.as_deref()?.trim());
@@ -158,7 +194,9 @@ fn guess_language(lines: &[Line]) -> &'static str {
     }
     match (nl, en) {
         (0, 0) => "",
-        _ if nl >= en => "nl",
+        _ if nl >= en * 3 => "nl",
+        // Dutch songs borrow plenty of English, hardly ever the other way.
+        _ if nl >= 3 && nl * 4 >= en => "nl+en",
         _ => "en",
     }
 }
@@ -166,7 +204,15 @@ fn guess_language(lines: &[Line]) -> &'static str {
 // ----------------------------------------------------------------- song parts
 
 fn split_parts(lines: &[Line], own_stanzas: bool) -> Vec<(Part, Range<usize>)> {
-    let choruses = find_choruses(lines);
+    // A person's stanzas are whole parts; if none of them comes back, the
+    // chorus may still be inside one.
+    let mut choruses = Vec::new();
+    if own_stanzas {
+        choruses = find_choruses(lines, true);
+    }
+    if choruses.is_empty() {
+        choruses = find_choruses(lines, false);
+    }
     let mut parts: Vec<(Part, Range<usize>)> = Vec::new();
     if choruses.is_empty() {
         let breaks = |i: usize| lines[i].new_stanza;
@@ -196,7 +242,7 @@ fn split_parts(lines: &[Line], own_stanzas: bool) -> Vec<(Part, Range<usize>)> {
                 parts.push((Part::Intro, at..end));
             } else if chorus.is_none() && len <= MIN_VERSE_LINES {
                 parts.push((Part::Outro, at..end));
-            } else if len == 1 || (chorus.is_some() && len < MIN_VERSE_LINES) {
+            } else if !own_stanzas && (len == 1 || (chorus.is_some() && len < MIN_VERSE_LINES)) {
                 // Too short to be a verse: a part of the chorus that was
                 // heard differently, or a hook that alternates with it.
                 parts.last_mut().unwrap().1.end = end;
@@ -245,8 +291,9 @@ fn split_region(
 }
 
 /// The block of lines that repeats most, everywhere it occurs. Empty if
-/// nothing comes back after something else was sung.
-fn find_choruses(lines: &[Line]) -> Vec<Range<usize>> {
+/// nothing comes back after something else was sung. `whole_stanzas`: only
+/// look at blocks that are exactly one stanza.
+fn find_choruses(lines: &[Line], whole_stanzas: bool) -> Vec<Range<usize>> {
     let n = lines.len();
     if !(5..=MAX_LINES).contains(&n) {
         return Vec::new();
@@ -269,6 +316,12 @@ fn find_choruses(lines: &[Line]) -> Vec<Range<usize>> {
         }
         line_at.push(words.len());
     }
+    let allowed = |r: &Range<usize>| {
+        !whole_stanzas
+            || ((r.start == 0 || lines[r.start].new_stanza)
+                && (r.end == n || lines[r.end].new_stanza)
+                && !lines[r.start + 1..r.end].iter().any(|l| l.new_stanza))
+    };
     let block = |r: &Range<usize>| &words[line_at[r.start]..line_at[r.end]];
 
     // How well the block starting at line `j` matches `a`: matched words
@@ -280,6 +333,9 @@ fn find_choruses(lines: &[Line]) -> Vec<Range<usize>> {
                 break;
             }
             let r = j..j + m;
+            if !allowed(&r) {
+                continue;
+            }
             let b = block(&r);
             let longest = a.len().max(b.len()) as f32;
             if (a.len().min(b.len()) as f32) < longest * MIN_MATCH
@@ -303,7 +359,7 @@ fn find_choruses(lines: &[Line]) -> Vec<Range<usize>> {
     for len in 2..=MAX_CHORUS_LINES.min(n / 2) {
         for i in 0..=n - len {
             let a = block(&(i..i + len));
-            if a.len() < MIN_CHORUS_WORDS {
+            if a.len() < MIN_CHORUS_WORDS || !allowed(&(i..i + len)) {
                 continue;
             }
             let mut a_sorted = a.to_vec();
@@ -386,16 +442,16 @@ const SPELLINGS: &[(&str, &str)] = &[
     ("boujie", "bougie"),
     ("oughtta", "oughta"),
     ("li'l", "lil'"),
+    ("cuz", "'cause"),
+    ("coz", "'cause"),
+    ("tho", "though"),
+    ("aye", "ayy"),
 ];
 /// Only in songs without Dutch, where these are (or look like) other words.
 const ENGLISH_SPELLINGS: &[(&str, &str)] = &[
     ("ima", "I'ma"),
     ("ok", "okay"),
-    ("cuz", "'cause"),
-    ("coz", "'cause"),
     ("til", "'til"),
-    ("tho", "though"),
-    ("aye", "ayy"),
     ("ay", "ayy"),
     ("lil", "lil'"),
     ("idk", "I don't know"),
@@ -689,6 +745,10 @@ mod tests {
         );
         let lines = song("Ik weet niet wat je ziet in mij\nMaar het is nog niet voorbij");
         let i = info("Weg", "A");
+        assert_eq!(guess_language(&lines), "nl");
+        let mixed = song("I need a win\nI close my eyes and I see the stars\nDachten dat ik niet was\nToch ben ik nu hem");
+        assert_eq!(guess_language(&mixed), "nl+en");
+        assert_eq!(guess_language(&song(V1)), "en");
         for lang in ["nl", "nl+en", ""] {
             assert!(render(&lines, &i, lang, false)
                 .starts_with("[Songtekst van \"Weg\"]\n\n[Verse]\nIk"));
@@ -728,5 +788,6 @@ mod tests {
         assert_eq!(nl("Oh whoa, I need a win."), "Oh woah, I need a win");
         // Mixed songs: only what is safe in both languages.
         assert_eq!(format_line("Imma til 5", "nl+en"), "I'ma til 5");
+        assert_eq!(format_line("Doe het, aye", "nl+en"), "Doe het, ayy");
     }
 }

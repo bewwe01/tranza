@@ -9,6 +9,7 @@ const STAGE_TEXT = {
   isolating: 'Isolating vocals',
   transcribing: 'Transcribing',
   timing: 'Timing lines',
+  converting: 'Converting…',
   done: 'Done', skipped: 'Already done', error: 'Failed', cancelled: 'Cancelled',
 };
 const LANG_NAME = { en: 'English', nl: 'Dutch', 'nl+en': 'Dutch + English', 'en+nl': 'English + Dutch' };
@@ -19,6 +20,12 @@ let extensions = [];
 // Queue entries: { kind: 'file', path } or { kind: 'server', song }, plus key, name, stage, progress,
 // message, lyrics, lrc, genius, language, outputs, seconds.
 let items = [];
+// Convert mode works on lyrics files, so it has a list of its own. This is
+// the list of the kind that isn't showing.
+let otherList = { items: [], selected: -1 };
+let songsMode = 'transcribe'; // the mode the song list's results are from
+let stopConverting = false;
+let gpuUsable = false;
 let serverOutDir = '';
 let selected = -1;
 let busy = false;
@@ -32,7 +39,7 @@ let view = 'txt';
 
 // Rough share of a song's time per step, for the overall percentage.
 const STEP_WEIGHT = { downloading: 8, decoding: 2, isolating: 45, transcribing: 45, timing: 12 };
-const ACTIVE = ['loading', 'downloading', 'decoding', 'isolating', 'transcribing', 'timing'];
+const ACTIVE = ['loading', 'downloading', 'decoding', 'isolating', 'transcribing', 'timing', 'converting'];
 const MEASURED = ['downloading', 'isolating', 'transcribing', 'timing'];
 const FINISHED = ['done', 'skipped', 'error', 'cancelled'];
 
@@ -122,7 +129,7 @@ function detailLine(it) {
 
 // What the graphics card does in this build, in words.
 function renderGpu(gpu) {
-  $('gpu-row').hidden = !gpu.whisper && !gpu.isolation;
+  gpuUsable = gpu.whisper || gpu.isolation;
   let note;
   if (gpu.name) note = `— ${gpu.name}`;
   else if (gpu.whisper && gpu.isolation) note = '— no Vulkan GPU found for Whisper; vocal isolation can still use it';
@@ -137,15 +144,16 @@ async function init() {
   models = snap.models;
   extensions = snap.extensions;
   busy = snap.busy;
-  $('isolate-row').hidden = !snap.can_isolate;
   canIsolate = snap.can_isolate;
   canAlign = snap.can_align;
   renderGpu(snap.gpu);
   serverOutDir = snap.server_out_dir;
-  $('formats').textContent = 'mp3, flac, wav, ogg, opus, m4a and more';
+  // Songs passed at launch need a mode that takes songs.
+  const argFiles = await invoke('initial_files');
+  if (argFiles.length && converting()) settings.mode = 'transcribe';
+  if (!converting()) songsMode = settings.mode;
   renderSettings();
   render();
-  const argFiles = await invoke('initial_files');
   if (argFiles.length) addPaths(argFiles);
 
   await listen('job', (e) => onJob(e.payload));
@@ -165,18 +173,23 @@ async function init() {
 
 $('tabs').addEventListener('click', (e) => {
   const tab = e.target.closest('button')?.dataset.tab;
-  if (!tab) return;
+  if (tab) showTab(tab);
+});
+
+function showTab(tab) {
   for (const b of $('tabs').querySelectorAll('button')) b.classList.toggle('on', b.dataset.tab === tab);
   $('tab-files').hidden = tab !== 'files';
   $('tab-server').hidden = tab !== 'server';
   if (tab === 'server') window.openServerTab?.();
-});
+}
 
 // ---------------------------------------------------------------- settings
 
+function converting() { return settings?.mode === 'convert'; }
+
 // Exact .lrc timing is measured on the isolated vocals.
 function needsVocals() {
-  return canAlign && (settings.mode === 'sync' || settings.format !== 'txt');
+  return canAlign && !converting() && (settings.mode === 'sync' || settings.format !== 'txt');
 }
 
 function renderSettings() {
@@ -197,10 +210,19 @@ function renderSettings() {
   for (const b of $('lead').querySelectorAll('button')) b.classList.toggle('on', Number(b.dataset.v) === (settings.lead_ms || 0));
   const sync = settings.mode === 'sync';
   // The sync mode needs the timing model, which comes with vocal isolation.
-  $('mode').closest('.field').hidden = !canAlign;
-  for (const id of ['model-row', 'language-row', 'format-row']) $(id).hidden = sync;
-  $('lead-row').hidden = !canAlign || (!sync && settings.format === 'txt');
-  $('empty-hint').innerHTML = sync
+  $('mode').querySelector('[data-v="sync"]').hidden = !canAlign;
+  const conv = converting();
+  for (const id of ['model-row', 'language-row', 'format-row']) $(id).hidden = sync || conv;
+  for (const id of ['cpu-row', 'genius-row', 'tabs']) $(id).hidden = conv;
+  $('isolate-row').hidden = conv || !canIsolate;
+  $('gpu-row').hidden = conv || !gpuUsable;
+  if (conv) showTab('files');
+  $('drop-title').textContent = conv ? 'Drop .lrc or .txt files or folders here' : 'Drop songs or folders here';
+  $('formats').textContent = conv ? 'If a song has both, the .lrc is used' : 'mp3, flac, wav, ogg, opus, m4a and more';
+  $('lead-row').hidden = conv || !canAlign || (!sync && settings.format === 'txt');
+  $('empty-hint').innerHTML = conv
+    ? 'Add lyrics files and press <b>Convert</b> to get texts you can paste into Genius.'
+    : sync
     ? 'Add a song, check its lyrics here, then press <b>Make .lrc</b>.'
     : 'Add a song, press <b>Transcribe</b>, then pick it in the list.';
   $('isolate').checked = !!settings.isolate || needsVocals();
@@ -217,7 +239,7 @@ function renderSettings() {
 // Server songs have no folder of their own: say where their lyrics go.
 function renderOutDir() {
   const el = $('outdir');
-  el.textContent = settings.out_dir ?? 'Next to each audio file';
+  el.textContent = settings.out_dir ?? (converting() ? 'Next to each lyrics file' : 'Next to each audio file');
   el.title = settings.out_dir ?? '';
   const note = $('outdir-note');
   note.hidden = !!settings.out_dir || !items.some((i) => i.kind === 'server');
@@ -244,8 +266,14 @@ for (const id of ['language', 'format', 'cpu']) {
 $('mode').addEventListener('click', (e) => {
   const v = e.target.closest('button')?.dataset.v;
   if (!v || v === settings.mode) return;
+  if ((v === 'convert') !== converting()) {
+    [otherList, items, selected] = [{ items, selected }, otherList.items, otherList.selected];
+    setStatus('');
+  }
   // Results of the other mode don't apply any more.
-  for (const it of items) {
+  const stale = v !== 'convert' && v !== songsMode;
+  if (v !== 'convert') songsMode = v;
+  for (const it of stale ? items : []) {
     if (FINISHED.includes(it.stage)) Object.assign(it, { stage: 'queued', progress: 0, message: null, lyrics: null, lrc: null, genius: null });
   }
   saveSettings({ mode: v }).then(render);
@@ -264,9 +292,13 @@ $('reset-out').addEventListener('click', () => saveSettings({ out_dir: null }));
 
 async function addPaths(paths) {
   if (!paths?.length || busy) return;
-  const files = await invoke('expand_paths', { paths });
+  const conv = converting();
+  const files = await invoke(conv ? 'expand_lyrics_paths' : 'expand_paths', { paths });
   const added = addItems(files.map((path) => ({ kind: 'file', path, key: path, name: path.split(/[\\/]/).pop() })));
-  if (!added) setStatus(files.length ? 'Those songs are already in the list.' : 'No audio files found there.');
+  if (!added) {
+    const none = conv ? 'No .lrc or .txt files found there.' : 'No audio files found there.';
+    setStatus(files.length ? 'Those are already in the list.' : none);
+  }
   else setStatus('');
 }
 
@@ -289,18 +321,19 @@ function inQueue(key) { return items.some((i) => i.key === key); }
 
 $('add-files').addEventListener('click', async () => {
   const picked = await dialog.open({
-    multiple: true, title: 'Choose songs',
-    filters: [{ name: 'Audio', extensions }],
+    multiple: true, title: converting() ? 'Choose lyrics files' : 'Choose songs',
+    filters: [converting() ? { name: 'Lyrics', extensions: ['lrc', 'txt'] } : { name: 'Audio', extensions }],
   });
   if (picked) addPaths(Array.isArray(picked) ? picked : [picked]);
 });
 $('add-folder').addEventListener('click', async () => {
-  const dir = await dialog.open({ directory: true, title: 'Choose a folder of songs' });
+  const dir = await dialog.open({ directory: true, title: converting() ? 'Choose a folder of lyrics files' : 'Choose a folder of songs' });
   if (dir) addPaths([dir]);
 });
 $('clear').addEventListener('click', () => { items = []; selected = -1; render(); window.onQueueChanged?.(); });
 
 $('start').addEventListener('click', async () => {
+  if (converting()) return convertAll();
   // Re-run everything that isn't finished; finished songs are kept as they are.
   const todo = items.filter((i) => !['done', 'skipped'].includes(i.stage));
   const jobs = todo.length ? todo : items;
@@ -322,7 +355,33 @@ $('start').addEventListener('click', async () => {
     render();
   }
 });
-$('cancel').addEventListener('click', () => invoke('cancel'));
+$('cancel').addEventListener('click', () => { stopConverting = true; invoke('cancel'); });
+
+async function convertAll() {
+  const todo = items.filter((i) => i.stage !== 'done');
+  batch = todo.length ? todo : items;
+  for (const i of batch) Object.assign(i, { stage: 'queued', message: null });
+  busy = true;
+  stopConverting = false;
+  let failed = 0;
+  for (const it of batch) {
+    if (stopConverting) { it.stage = 'cancelled'; continue; }
+    it.stage = 'converting';
+    render();
+    try {
+      const r = await invoke('convert_lyrics', { path: it.path });
+      Object.assign(it, { stage: 'done', lyrics: r.text, genius: r.text, outputs: [r.output] });
+    } catch (e) {
+      Object.assign(it, { stage: 'error', message: String(e) });
+      failed++;
+    }
+  }
+  if (!items[selected]?.genius) selected = items.findIndex((i) => i.genius);
+  busy = false;
+  const done = batch.filter((i) => i.stage === 'done').length;
+  statusText = `${done} converted${failed ? `, ${failed} failed` : ''}`;
+  render();
+}
 
 function startRun() {
   const sync = settings.mode === 'sync';
@@ -436,10 +495,11 @@ function render() {
   });
 
   const n = items.length;
-  $('queue-count').textContent = n ? `${n} song${n === 1 ? '' : 's'}` : 'No songs yet';
+  const noun = converting() ? 'file' : 'song';
+  $('queue-count').textContent = n ? `${n} ${noun}${n === 1 ? '' : 's'}` : `No ${noun}s yet`;
   $('clear').hidden = !n || busy;
   $('start').disabled = !n || busy;
-  $('start').textContent = busy ? 'Working…' : settings?.mode === 'sync' ? 'Make .lrc' : 'Transcribe';
+  $('start').textContent = busy ? 'Working…' : converting() ? 'Convert' : settings?.mode === 'sync' ? 'Make .lrc' : 'Transcribe';
   $('cancel').hidden = !busy;
   for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'gpu', 'genius', 'add-all', 'e-load', 'e-clear']) $(id).disabled = busy;
   if (settings) $('isolate').disabled = busy || needsVocals();
@@ -481,8 +541,8 @@ function renderViewer() {
   if (it.language) meta.push(LANG_NAME[it.language] ?? it.language);
   if (it.seconds) meta.push(`${Math.round(it.seconds)} s`);
   // Syncing gives no plain version: that is the text the user put in.
-  const versions = { txt: sync && it.lrc != null ? null : it.lyrics, lrc: it.lrc, genius: it.genius };
-  const shown = versions[view] != null ? view : versions.txt != null ? 'txt' : 'lrc';
+  const versions = converting() ? { genius: it.genius } : { txt: sync && it.lrc != null ? null : it.lyrics, lrc: it.lrc, genius: it.genius };
+  const shown = versions[view] != null ? view : ['txt', 'lrc', 'genius'].find((v) => versions[v] != null);
   let count = 0;
   for (const b of $('v-view').querySelectorAll('button')) {
     b.hidden = versions[b.dataset.v] == null;
@@ -569,6 +629,12 @@ function renderStatus() {
     return;
   }
   $('overall').hidden = !busy;
+  if (busy && converting()) {
+    const n = batch.filter((i) => FINISHED.includes(i.stage)).length;
+    $('overall').firstElementChild.style.width = `${(n / batch.length) * 100}%`;
+    $('status').textContent = `Converting ${Math.min(n + 1, batch.length)} of ${batch.length}`;
+    return;
+  }
   if (busy && batch.length) {
     const fraction = batchFraction();
     const pct = Math.floor(fraction * 100);

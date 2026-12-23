@@ -31,6 +31,9 @@ enum Command {
     /// Make a timed .lrc from songs whose lyrics you already have: in the
     /// song's tags, in a .txt/.lrc next to it, or given with --lyrics.
     Sync(SyncArgs),
+    /// Turn .lrc or .txt lyrics files (or folders of them) into texts for
+    /// Genius, <song>.genius.txt.
+    Convert(ConvertArgs),
     /// List or download Whisper models.
     Models {
         #[command(subcommand)]
@@ -103,6 +106,23 @@ struct TranscribeArgs {
     #[arg(long)]
     prompt: bool,
     /// Print the lyrics to the terminal too.
+    #[arg(long)]
+    print: bool,
+}
+
+#[derive(clap::Args)]
+struct ConvertArgs {
+    /// Lyrics files or folders (folders are searched recursively; a song with
+    /// both an .lrc and a .txt uses the .lrc).
+    #[arg(required = true)]
+    inputs: Vec<PathBuf>,
+    /// Write the texts here instead of next to each file.
+    #[arg(short, long)]
+    out_dir: Option<PathBuf>,
+    /// Overwrite existing .genius.txt files.
+    #[arg(long)]
+    overwrite: bool,
+    /// Print the texts to the terminal too.
     #[arg(long)]
     print: bool,
 }
@@ -186,6 +206,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Transcribe(args) => transcribe(args),
         Command::Sync(args) => sync(args),
+        Command::Convert(args) => convert(args),
     }
 }
 
@@ -242,11 +263,11 @@ fn resolve_model(spec: &str) -> Result<PathBuf> {
     download(model)
 }
 
-fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+fn collect_inputs(inputs: &[PathBuf], wanted: fn(&Path) -> bool) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for input in inputs {
         if input.is_dir() {
-            walk(input, &mut files)?;
+            walk(input, &mut files, wanted)?;
         } else if input.is_file() {
             files.push(input.clone());
         } else {
@@ -256,7 +277,7 @@ fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, wanted: fn(&Path) -> bool) -> Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -264,8 +285,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     entries.sort();
     for path in entries {
         if path.is_dir() {
-            walk(&path, out)?;
-        } else if audio::is_supported(&path) {
+            walk(&path, out, wanted)?;
+        } else if wanted(&path) {
             out.push(path);
         }
     }
@@ -273,7 +294,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 fn transcribe(args: TranscribeArgs) -> Result<()> {
-    let files = collect_inputs(&args.inputs)?;
+    let files = collect_inputs(&args.inputs, audio::is_supported)?;
     if files.is_empty() {
         bail!("no audio files found");
     }
@@ -520,8 +541,48 @@ fn transcribe_one(
     Ok(())
 }
 
+fn convert(args: ConvertArgs) -> Result<()> {
+    use tranza_core::convert;
+    let files = convert::one_per_song(collect_inputs(&args.inputs, convert::is_supported)?);
+    if files.is_empty() {
+        bail!("no .lrc or .txt files found");
+    }
+    if let Some(dir) = &args.out_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut failures = 0;
+    for file in &files {
+        let target = convert::output_path(file, args.out_dir.as_deref());
+        if !args.overwrite && target.exists() {
+            eprintln!("{} exists, skipping (use --overwrite)", target.display());
+            continue;
+        }
+        let result = convert::file_to_genius(file).and_then(|text| {
+            std::fs::write(&target, &text)
+                .with_context(|| format!("cannot write {}", target.display()))?;
+            Ok(text)
+        });
+        match result {
+            Ok(text) => {
+                eprintln!("{} → {}", file.display(), target.display());
+                if args.print {
+                    println!("{text}");
+                }
+            }
+            Err(e) => {
+                eprintln!("{}: {e:#}", file.display());
+                failures += 1;
+            }
+        }
+    }
+    if failures > 0 {
+        bail!("{failures} of {} files failed", files.len());
+    }
+    Ok(())
+}
+
 fn sync(args: SyncArgs) -> Result<()> {
-    let files = collect_inputs(&args.inputs)?;
+    let files = collect_inputs(&args.inputs, audio::is_supported)?;
     if files.is_empty() {
         bail!("no audio files found");
     }

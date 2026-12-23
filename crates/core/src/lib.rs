@@ -12,6 +12,7 @@
 pub mod align;
 pub mod audio;
 pub mod cleanup;
+pub mod convert;
 pub mod device;
 pub mod export;
 pub mod genius;

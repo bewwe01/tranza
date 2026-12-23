@@ -62,7 +62,11 @@ fn strip_tags(raw: &str) -> String {
             None => break,
         }
     }
-    // Word-level `.lrc` (`<00:12.34>word`): drop the inline stamps.
+    strip_word_times(s)
+}
+
+/// Word-level `.lrc` (`<00:12.34>word`): drop the inline stamps.
+pub(crate) fn strip_word_times(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tranza_core::convert;
 use tranza_core::device::{self, CpuUsage};
 use tranza_core::export::{self, Format, SongInfo};
 use tranza_core::subsonic::{self, Credentials, Server, Song};
@@ -38,8 +39,8 @@ pub struct Settings {
     pub cpu: CpuUsage,
     /// Use the graphics card where this build can.
     pub gpu: bool,
-    /// "transcribe" (lyrics from the audio) or "sync" (time the user's own
-    /// lyrics into an .lrc).
+    /// "transcribe" (lyrics from the audio), "sync" (time the user's own
+    /// lyrics into an .lrc) or "convert" (lyrics files into Genius texts).
     pub mode: String,
     /// Show .lrc lines this many milliseconds early.
     pub lead_ms: u64,
@@ -267,12 +268,59 @@ fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> 
 fn expand_paths(paths: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     for p in paths {
-        collect(Path::new(&p), &mut out, 0);
+        collect(Path::new(&p), &mut out, 0, audio::is_supported);
     }
     out.into_iter().map(|p| p.display().to_string()).collect()
 }
 
-fn collect(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+/// The same for the lyrics files of convert mode.
+#[tauri::command]
+fn expand_lyrics_paths(paths: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in paths {
+        collect(Path::new(&p), &mut out, 0, convert::is_supported);
+    }
+    convert::one_per_song(out)
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+#[derive(Serialize)]
+struct Converted {
+    text: String,
+    output: String,
+}
+
+/// Lay out one lyrics file for Genius and save it next to the file (or in the
+/// chosen folder).
+#[tauri::command]
+async fn convert_lyrics(state: State<'_, AppState>, path: String) -> Result<Converted, String> {
+    let out_dir = state
+        .settings
+        .lock()
+        .unwrap()
+        .out_dir
+        .clone()
+        .map(PathBuf::from);
+    blocking(move || {
+        let path = PathBuf::from(path);
+        let text = convert::file_to_genius(&path)?;
+        let output = convert::output_path(&path, out_dir.as_deref());
+        if let Some(dir) = output.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&output, &text)
+            .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", output.display()))?;
+        Ok(Converted {
+            text,
+            output: output.display().to_string(),
+        })
+    })
+    .await
+}
+
+fn collect(path: &Path, out: &mut Vec<PathBuf>, depth: usize, wanted: fn(&Path) -> bool) {
     if path.is_dir() {
         if depth > 8 {
             return;
@@ -283,9 +331,9 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
         let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         entries.sort();
         for e in entries {
-            collect(&e, out, depth + 1);
+            collect(&e, out, depth + 1, wanted);
         }
-    } else if audio::is_supported(path) && !out.iter().any(|p| p == path) {
+    } else if wanted(path) && !out.iter().any(|p| p == path) {
         out.push(path.to_path_buf());
     }
 }
@@ -401,7 +449,7 @@ fn read_lyrics_file(path: String) -> Result<String, String> {
         return Err("That file is too large to be lyrics".into());
     }
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = convert::decode(&bytes);
     Ok(lyrics_text(&lyrics::parse(&text)))
 }
 
@@ -1119,6 +1167,8 @@ pub fn run() {
             get_state,
             save_settings,
             expand_paths,
+            expand_lyrics_paths,
+            convert_lyrics,
             initial_files,
             cancel,
             server_status,

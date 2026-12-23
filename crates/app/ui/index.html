@@ -76,6 +76,14 @@
           </div>
         </div>
 
+        <div class="field" id="genius-row">
+          <span>Genius</span>
+          <label class="toggle" title="Song parts like [Verse 1] and [Chorus], written the way Genius wants. Check the parts and words against the song before you submit.">
+            <input type="checkbox" id="genius" />
+            <span>Also save a text for Genius <em class="muted">— with [Verse] and [Chorus], ready to paste</em></span>
+          </label>
+        </div>
+
         <div class="field" id="lead-row">
           <span>Timing</span>
           <div class="seg" id="lead" title="When each .lrc line shows up. Exact is when the singing starts; earlier gives you a moment to read ahead.">
@@ -194,6 +202,7 @@
             <div class="seg small-seg" id="v-view" hidden>
               <button data-v="txt">Plain</button>
               <button data-v="lrc">Timed</button>
+              <button data-v="genius">Genius</button>
             </div>
             <button id="copy" class="secondary">Copy</button>
             <button id="show" class="secondary">Show file</button>

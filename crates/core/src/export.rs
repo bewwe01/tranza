@@ -9,6 +9,8 @@ pub enum Format {
     #[default]
     Txt,
     Lrc,
+    /// Laid out for pasting into Genius, see [`crate::genius`].
+    Genius,
 }
 
 impl Format {
@@ -16,6 +18,8 @@ impl Format {
         match self {
             Format::Txt => "txt",
             Format::Lrc => "lrc",
+            // Its own name: a plain .txt may sit next to it.
+            Format::Genius => "genius.txt",
         }
     }
 }
@@ -81,6 +85,7 @@ pub fn render(lines: &[Line], format: Format, info: &SongInfo, language: &str) -
     match format {
         Format::Txt => to_txt(lines),
         Format::Lrc => to_lrc(lines, info, language),
+        Format::Genius => crate::genius::render(lines, info, language, false),
     }
 }
 

@@ -66,6 +66,9 @@ struct TranscribeArgs {
     language: Language,
     #[arg(short, long, value_enum, default_value = "txt")]
     format: OutFormat,
+    /// Also write <song>.genius.txt, laid out for pasting into Genius.
+    #[arg(long)]
+    genius: bool,
     /// Write output here instead of next to each audio file.
     #[arg(short, long)]
     out_dir: Option<PathBuf>,
@@ -112,6 +115,9 @@ struct SyncArgs {
     /// The lyrics as a text or .lrc file (only with a single song).
     #[arg(long, value_name = "FILE")]
     lyrics: Option<PathBuf>,
+    /// Also write <song>.genius.txt, laid out for pasting into Genius.
+    #[arg(long)]
+    genius: bool,
     /// Write the .lrc here instead of next to each audio file.
     #[arg(short, long)]
     out_dir: Option<PathBuf>,
@@ -271,11 +277,14 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
     if files.is_empty() {
         bail!("no audio files found");
     }
-    let formats: &[Format] = match args.format {
-        OutFormat::Txt => &[Format::Txt],
-        OutFormat::Lrc => &[Format::Lrc],
-        OutFormat::Both => &[Format::Txt, Format::Lrc],
+    let mut formats = match args.format {
+        OutFormat::Txt => vec![Format::Txt],
+        OutFormat::Lrc => vec![Format::Lrc],
+        OutFormat::Both => vec![Format::Txt, Format::Lrc],
     };
+    if args.genius {
+        formats.push(Format::Genius);
+    }
     if let Some(dir) = &args.out_dir {
         std::fs::create_dir_all(dir)?;
     }
@@ -478,6 +487,11 @@ fn transcribe_one(
         artist: song.artist.clone(),
     };
     for (format, path) in targets {
+        // Adding a format to a finished song must not undo edits to the others.
+        if !args.overwrite && path.exists() {
+            eprintln!("{prefix}: kept the existing {}", path.display());
+            continue;
+        }
         let lines = if *format == Format::Lrc {
             &timed
         } else {
@@ -542,7 +556,10 @@ fn sync(args: SyncArgs) -> Result<()> {
             file.file_name().unwrap_or_default().to_string_lossy()
         );
         let target = export::output_path(file, args.out_dir.as_deref(), Format::Lrc);
-        if !args.overwrite && target.exists() {
+        let genius = args
+            .genius
+            .then(|| export::output_path(file, args.out_dir.as_deref(), Format::Genius));
+        if !args.overwrite && target.exists() && genius.as_ref().is_none_or(|g| g.exists()) {
             eprintln!(
                 "{prefix}: {} exists, skipping (use --overwrite)",
                 target.display()
@@ -575,8 +592,18 @@ fn sync(args: SyncArgs) -> Result<()> {
                 artist: song.artist.clone(),
             };
             let lrc = export::to_lrc(&lines, &info, "");
-            std::fs::write(&target, &lrc)
-                .with_context(|| format!("cannot write {}", target.display()))?;
+            let mut outputs = vec![(&target, lrc.clone())];
+            if let Some(path) = &genius {
+                outputs.push((path, tranza_core::genius::render(&lines, &info, "", true)));
+            }
+            for (path, text) in outputs {
+                if !args.overwrite && path.exists() {
+                    eprintln!("{prefix}: kept the existing {}", path.display());
+                    continue;
+                }
+                std::fs::write(path, text)
+                    .with_context(|| format!("cannot write {}", path.display()))?;
+            }
             eprintln!(
                 "{prefix}: {placed} of {} lines timed from {source}, {:.0}s audio in {:.1}s → {}",
                 lines.len(),

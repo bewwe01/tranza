@@ -17,7 +17,7 @@ let settings = null;
 let models = [];
 let extensions = [];
 // Queue entries: { kind: 'file', path } or { kind: 'server', song }, plus key, name, stage, progress,
-// message, lyrics, language, outputs, seconds.
+// message, lyrics, lrc, genius, language, outputs, seconds.
 let items = [];
 let serverOutDir = '';
 let selected = -1;
@@ -27,7 +27,7 @@ let download = null; // { model, done, total }
 let run = { isolate: false, mixed: false, sync: false, align: false, started: 0 };
 let canIsolate = false;
 let canAlign = false;
-// Which version the lyrics pane shows when both exist: 'txt' or 'lrc'.
+// Which version the lyrics pane shows, if the song has it: 'txt', 'lrc' or 'genius'.
 let view = 'txt';
 
 // Rough share of a song's time per step, for the overall percentage.
@@ -209,6 +209,7 @@ function renderSettings() {
     ? '— always on for .lrc, the timing needs it'
     : '— much better on busy mixes, about twice as slow';
   $('gpu').checked = !!settings.gpu;
+  $('genius').checked = !!settings.genius;
   $('reset-out').hidden = !settings.out_dir;
   renderOutDir();
 }
@@ -232,6 +233,7 @@ async function saveSettings(patch) {
 
 $('model').addEventListener('change', (e) => saveSettings({ model: e.target.value }));
 $('isolate').addEventListener('change', (e) => saveSettings({ isolate: e.target.checked }));
+$('genius').addEventListener('change', (e) => saveSettings({ genius: e.target.checked }));
 $('gpu').addEventListener('change', (e) => saveSettings({ gpu: e.target.checked }));
 for (const id of ['language', 'format', 'cpu']) {
   $(id).addEventListener('click', (e) => {
@@ -244,7 +246,7 @@ $('mode').addEventListener('click', (e) => {
   if (!v || v === settings.mode) return;
   // Results of the other mode don't apply any more.
   for (const it of items) {
-    if (FINISHED.includes(it.stage)) Object.assign(it, { stage: 'queued', progress: 0, message: null, lyrics: null, lrc: null });
+    if (FINISHED.includes(it.stage)) Object.assign(it, { stage: 'queued', progress: 0, message: null, lyrics: null, lrc: null, genius: null });
   }
   saveSettings({ mode: v }).then(render);
 });
@@ -352,6 +354,7 @@ function onJob(ev) {
   if (ev.message !== undefined) item.message = ev.message;
   if (ev.lyrics != null) item.lyrics = ev.lyrics;
   if (ev.lrc != null) item.lrc = ev.lrc;
+  if (ev.genius != null) item.genius = ev.genius;
   if (ev.language) item.language = ev.language;
   if (ev.outputs?.length) item.outputs = ev.outputs;
   if (ev.seconds) item.seconds = ev.seconds;
@@ -438,7 +441,7 @@ function render() {
   $('start').disabled = !n || busy;
   $('start').textContent = busy ? 'Working…' : settings?.mode === 'sync' ? 'Make .lrc' : 'Transcribe';
   $('cancel').hidden = !busy;
-  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'gpu', 'add-all', 'e-load', 'e-clear']) $(id).disabled = busy;
+  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'gpu', 'genius', 'add-all', 'e-load', 'e-clear']) $(id).disabled = busy;
   if (settings) $('isolate').disabled = busy || needsVocals();
   $('e-text').readOnly = busy;
   for (const b of document.querySelectorAll('.seg button')) b.disabled = busy;
@@ -449,6 +452,18 @@ function render() {
 
 // The song whose lyrics the editor holds, so typing isn't undone by re-renders.
 let editorKey = null;
+
+// The saved file that holds this version (the first one if it wasn't saved).
+function shownFile(it, version) {
+  const files = it.outputs ?? [];
+  const isGenius = (f) => f.endsWith('.genius.txt');
+  const fits = {
+    genius: isGenius,
+    lrc: (f) => f.endsWith('.lrc'),
+    txt: (f) => f.endsWith('.txt') && !isGenius(f),
+  }[version];
+  return files.find(fits) ?? files[0];
+}
 
 function renderViewer() {
   const it = items[selected];
@@ -465,13 +480,21 @@ function renderViewer() {
   const meta = [];
   if (it.language) meta.push(LANG_NAME[it.language] ?? it.language);
   if (it.seconds) meta.push(`${Math.round(it.seconds)} s`);
-  if (it.outputs?.length) meta.push(it.outputs[it.lrc && view === 'lrc' ? it.outputs.length - 1 : 0]);
+  // Syncing gives no plain version: that is the text the user put in.
+  const versions = { txt: sync && it.lrc != null ? null : it.lyrics, lrc: it.lrc, genius: it.genius };
+  const shown = versions[view] != null ? view : versions.txt != null ? 'txt' : 'lrc';
+  let count = 0;
+  for (const b of $('v-view').querySelectorAll('button')) {
+    b.hidden = versions[b.dataset.v] == null;
+    b.classList.toggle('on', b.dataset.v === shown);
+    count += !b.hidden;
+  }
+  $('v-view').hidden = count < 2;
+  const file = shownFile(it, shown);
+  $('show').dataset.file = file ?? '';
+  if (file) meta.push(file);
   $('v-meta').textContent = meta.join(' · ');
-  const both = it.lrc != null && it.lyrics != null && !sync;
-  $('v-view').hidden = !both;
-  const showLrc = it.lrc != null && (sync || view === 'lrc' || !both);
-  for (const b of $('v-view').querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === (showLrc ? 'lrc' : 'txt'));
-  $('v-text').textContent = (showLrc ? it.lrc : it.lyrics) || 'No vocals recognised in this song.';
+  $('v-text').textContent = versions[shown] || 'No vocals recognised in this song.';
   $('show').disabled = !it.outputs?.length;
 }
 
@@ -572,7 +595,7 @@ $('copy').addEventListener('click', async () => {
   setTimeout(() => ($('copy').textContent = 'Copy'), 1200);
 });
 $('show').addEventListener('click', () => {
-  const out = items[selected]?.outputs?.[0];
+  const out = $('show').dataset.file;
   if (out) invoke('reveal', { path: out }).catch((e) => setStatus(String(e)));
 });
 

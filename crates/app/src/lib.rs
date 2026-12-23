@@ -25,6 +25,8 @@ pub struct Settings {
     pub language: String,
     /// "txt", "lrc" or "both".
     pub format: String,
+    /// Also save a text laid out for pasting into Genius.
+    pub genius: bool,
     /// None: write lyrics next to each audio file.
     pub out_dir: Option<String>,
     pub overwrite: bool,
@@ -54,6 +56,7 @@ impl Default for Settings {
             .to_string(),
             language: "auto".into(),
             format: "txt".into(),
+            genius: false,
             out_dir: None,
             overwrite: true,
             // Slow on phones without a fast NPU; the user can still turn it on.
@@ -73,14 +76,16 @@ impl Settings {
     }
 
     fn formats(&self) -> Vec<Format> {
-        if self.syncing() {
-            return vec![Format::Lrc];
-        }
-        match self.format.as_str() {
+        let mut formats = match self.format.as_str() {
+            _ if self.syncing() => vec![Format::Lrc],
             "lrc" => vec![Format::Lrc],
             "both" => vec![Format::Txt, Format::Lrc],
             _ => vec![Format::Txt],
+        };
+        if self.genius {
+            formats.push(Format::Genius);
         }
+        formats
     }
 }
 
@@ -199,6 +204,8 @@ struct JobEvent {
     lyrics: Option<String>,
     /// The timed version, when an .lrc was made.
     lrc: Option<String>,
+    /// The version laid out for Genius, when that was asked for.
+    genius: Option<String>,
     language: Option<String>,
     outputs: Vec<String>,
     seconds: Option<f64>,
@@ -829,12 +836,17 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
         };
         if !settings.overwrite && targets.iter().all(|(_, p)| p.exists()) {
             let lyrics = std::fs::read_to_string(&targets[0].1).ok();
+            let genius = targets
+                .iter()
+                .find(|(f, _)| *f == Format::Genius)
+                .and_then(|(_, p)| std::fs::read_to_string(p).ok());
             emit(JobEvent {
                 index,
                 stage: "skipped",
                 progress: 100,
                 message: Some("Lyrics file already exists".into()),
                 lyrics,
+                genius,
                 outputs: targets
                     .iter()
                     .map(|(_, p)| p.display().to_string())
@@ -952,8 +964,15 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                 let placed = time_lines(app, state, settings, &samples, &mut lines, false, index)?;
                 export::shift_earlier(&mut lines, settings.lead_ms);
                 let lrc = export::to_lrc(&lines, &info, "");
-                for (_, out) in &targets {
-                    write(out, &lrc)?;
+                let mut genius = None;
+                for (format, out) in &targets {
+                    if *format == Format::Genius {
+                        let text = tranza_core::genius::render(&lines, &info, "", true);
+                        write(out, &text)?;
+                        genius = Some(text);
+                    } else {
+                        write(out, &lrc)?;
+                    }
                 }
                 return Ok(JobEvent {
                     index,
@@ -961,6 +980,7 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                     progress: 100,
                     lyrics: Some(export::to_txt(&lines)),
                     lrc: Some(lrc),
+                    genius,
                     outputs: targets
                         .iter()
                         .map(|(_, p)| p.display().to_string())
@@ -1019,14 +1039,19 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
             }
             export::shift_earlier(&mut timed, settings.lead_ms);
             let mut lrc = None;
+            let mut genius = None;
             for (format, out) in &targets {
                 let text = match format {
                     Format::Lrc => export::to_lrc(&timed, &info, &transcript.language),
-                    Format::Txt => export::to_txt(&lines),
+                    Format::Txt | Format::Genius => {
+                        export::render(&lines, *format, &info, &transcript.language)
+                    }
                 };
                 write(out, &text)?;
-                if *format == Format::Lrc {
-                    lrc = Some(text);
+                match format {
+                    Format::Lrc => lrc = Some(text),
+                    Format::Genius => genius = Some(text),
+                    Format::Txt => {}
                 }
             }
             Ok(JobEvent {
@@ -1035,6 +1060,7 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                 progress: 100,
                 lyrics: Some(export::to_txt(&lines)),
                 lrc,
+                genius,
                 language: Some(transcript.language),
                 outputs: targets
                     .iter()

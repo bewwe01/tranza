@@ -20,7 +20,8 @@ reports `VCRUNTIME140.dll` missing, install the *Visual C++ Redistributable (x64
 Microsoft.
 Drop songs or folders on the window, or use **Add files**, pick a model, language and
 output format, and press **Transcribe**. Lyrics show up next to the list and are saved as
-`.txt` / `.lrc`, next to each song or in a folder you choose. Files passed on the command
+`.txt` / `.lrc`, next to each song or in a folder you choose. Tick **Genius** to also get a
+text to paste into Genius ([more](#genius)). Files passed on the command
 line, or via *Open with → Tranza*, are queued at start.
 
 ### Sync lyrics you already have
@@ -62,6 +63,9 @@ tranza transcribe song.flac
 
 # A whole folder, Dutch, timed .lrc and plain .txt, into ./lyrics
 tranza transcribe ~/Music/Album -l nl -f both -o lyrics
+
+# Timed .lrc for your player plus a text for Genius
+tranza transcribe song.flac -f lrc --genius
 
 # Time lyrics you already have (tags, song.txt, or --lyrics) into song.lrc
 tranza sync song.flac
@@ -108,6 +112,22 @@ song. Turn it off with the **Isolate vocals** switch, or `--no-isolate` on the c
 It runs on ONNX Runtime, linked statically into the exe. For a local build without that
 download, use `--no-default-features --features ort-dynamic` and point `ORT_DYLIB_PATH` at
 an `onnxruntime` library.
+
+## Genius
+
+With **Also save a text for Genius** ticked (`--genius` on the command line), every song also
+gets a `Song.genius.txt`, whatever else you save. It follows Genius's transcription guide:
+
+- `[Intro]`, `[Verse 1]`, `[Chorus]`, `[Bridge]` and `[Outro]` headers, one blank line between
+  parts and none inside them, and repeated choruses typed out in full.
+- Dutch songs open with `[Songtekst van "Title" ft. Guest]` and use the same English part
+  names, as Dutch pages on Genius do.
+- Ad-libs as `(Yeah)`, small numbers in words, straight quotes, no commas or full stops at the
+  end of a line, and Genius's spellings (`'cause`, `tryna`, `okay`, `I'ma`, ...).
+
+The parts are worked out from which lines come back, so check them before you submit, along
+with the words. What Tranza can't know is left to you: who sings which part
+(`[Verse 1: Name]`), pre-choruses, and `[?]` for words nobody can make out.
 
 ## Line timing (`.lrc`)
 

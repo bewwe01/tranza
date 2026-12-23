@@ -174,3 +174,9 @@ input:focus { outline: none; border-color: var(--accent); }
 }
 .lyrics-edit:focus { border-color: var(--accent); }
 .small-seg button { padding: 4px 10px; }
+.right { min-width: 0; }
+.viewer-head > div:first-child { min-width: 0; }
+.viewer-head p { overflow-wrap: anywhere; }
+.viewer-actions .seg { flex: none; }
+.viewer-actions button { white-space: nowrap; }
+@media (max-width: 1180px) { .viewer-head { flex-wrap: wrap; } }

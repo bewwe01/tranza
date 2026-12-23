@@ -220,7 +220,7 @@ function renderOutDir() {
   el.title = settings.out_dir ?? '';
   const note = $('outdir-note');
   note.hidden = !!settings.out_dir || !items.some((i) => i.kind === 'server');
-  note.textContent = `Server songs: ${serverOutDir}`;
+  note.textContent = `Server songs: ${serverOutDir}, in a folder per album`;
   note.title = serverOutDir;
 }
 

@@ -422,6 +422,8 @@ struct ServerStatus {
     user: String,
     kind: Option<String>,
     version: Option<String>,
+    /// See `Credentials::real_names`; `None` asks for a new sign-in.
+    real_names: Option<bool>,
 }
 
 fn current_server(state: &AppState) -> Result<Server, String> {
@@ -453,6 +455,7 @@ fn server_status(state: State<AppState>) -> Option<ServerStatus> {
         user: c.user.clone(),
         kind: None,
         version: None,
+        real_names: c.real_names,
     })
 }
 
@@ -474,6 +477,7 @@ async fn server_connect(
         user: creds.user,
         kind: Some(info.kind),
         version: info.version,
+        real_names: creds.real_names,
     })
 }
 
@@ -819,12 +823,7 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                 let dir = server_out_dir(out_dir.as_deref());
                 formats
                     .iter()
-                    .map(|&f| {
-                        (
-                            f,
-                            dir.join(export::named(song.file_stem().as_ref(), f.extension())),
-                        )
-                    })
+                    .map(|&f| (f, song.lyrics_path(&dir, f.extension())))
                     .collect()
             }
         };

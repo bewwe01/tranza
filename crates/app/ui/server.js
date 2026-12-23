@@ -13,10 +13,18 @@
 
   async function refreshStatus() {
     status = await invoke('server_status');
+    if (status && status.real_names == null) {
+      // Signed in with an older Tranza, which didn't ask for real file names.
+      $('srv-url').value = status.url;
+      $('srv-user').value = status.user;
+      $('login-msg').textContent = 'Please sign in once more, so lyrics can be saved under each song\'s real file name.';
+      status = null;
+    }
     $('login').hidden = !!status;
     $('browser').hidden = !status;
     if (status) {
       $('srv-who').textContent = `${status.user} @ ${host(status.url)}`;
+      $('srv-names').hidden = status.real_names;
     } else if (settings?.server == null) {
       $('srv-url').value ||= '';
     }

@@ -39,10 +39,16 @@ The **Navidrome** tab signs in to a Navidrome server, or any Subsonic-compatible
 `192.168.1.10:4533`, `https://music.example.com`, or a link copied from the Navidrome web
 app. Browse **Artists → Albums → Songs** or **Playlists**, or search, and add single songs
 or a whole album with **Add all**. Server songs are downloaded to a temporary file,
-transcribed, and the file is removed again; their lyrics are saved as
-`Artist - Title.txt` in the folder you chose, or in `Documents\Tranza Lyrics`.
+transcribed, and the file is removed again. Their lyrics get the name of the song's own
+file, in a folder per album inside the folder you chose (or `Documents\Tranza Lyrics`):
+`02 - Song.wav` gives `Album\02 - Song.lrc`. Put it next to the song on the server and
+Navidrome finds it.
 
-The password is never stored: Tranza keeps Subsonic's salted token (`md5(password + salt)`)
+Navidrome normally tells apps a made-up file name. At sign-in Tranza turns on **Report Real
+Path** for its own entry under *Settings → Players*; nothing else on the server changes.
+
+The password is never stored. It is sent to the server once, when you sign in to Navidrome,
+as its web page does; after that Tranza keeps Subsonic's salted token (`md5(password + salt)`)
 and the salt, which the server accepts until you change your password. **Sign out** forgets
 them.
 

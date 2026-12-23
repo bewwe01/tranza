@@ -1,8 +1,9 @@
 //! Navidrome (and any Subsonic-compatible server: Gonic, Airsonic, Ampache…).
 //!
-//! Sign-in uses Subsonic's salted token, `md5(password + salt)`, so the
-//! password itself is never sent and never stored: only the token and salt
-//! are kept, and they work until the password changes.
+//! Requests use Subsonic's salted token, `md5(password + salt)`. Only the
+//! token and salt are stored, never the password, and they work until the
+//! password changes. The password itself is sent once, at sign-in, and only to
+//! a Navidrome server: see [`Server::report_real_paths`].
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -17,6 +18,9 @@ use crate::models::http_agent;
 
 const API_VERSION: &str = "1.16.1";
 const CLIENT: &str = "tranza";
+/// Navidrome keeps settings per app, told apart by this. Keep it the same in
+/// every version, or the "report real path" setting is lost on an update.
+const USER_AGENT: &str = "Tranza";
 
 /// What to remember to reconnect without the password.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -26,6 +30,10 @@ pub struct Credentials {
     pub user: String,
     pub token: String,
     pub salt: String,
+    /// Whether the server tells the songs' real file names. `None`: signed in
+    /// with a version of Tranza that didn't ask for them yet.
+    #[serde(default)]
+    pub real_names: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,17 +70,49 @@ pub struct Song {
     pub duration: Option<u32>,
     /// File extension on the server, e.g. `flac`.
     pub suffix: String,
+    /// Where the song is on the server, as far as the server says.
+    #[serde(default)]
+    pub path: String,
 }
 
 impl Song {
-    /// `Artist - Title`, safe as a file name.
+    /// The song's own file name without its extension, so that lyrics saved
+    /// under it are found by the server; `Artist - Title` if it isn't known.
     pub fn file_stem(&self) -> String {
+        let file = self.path.rsplit(['/', '\\']).next().unwrap_or("");
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        if !stem.trim().is_empty() {
+            // Keep the name exactly, dots and all; only replace what Windows
+            // can't store.
+            return stem
+                .chars()
+                .map(|c| {
+                    if "<>:\"|?*".contains(c) || c.is_control() {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+        }
         let name = if self.artist.is_empty() {
             self.title.clone()
         } else {
             format!("{} - {}", self.artist, self.title)
         };
         crate::export::safe_file_name(&name)
+    }
+
+    /// The song's lyrics file inside `dir`: `Album/<song file name>.<ext>`.
+    /// Names like "01 - Intro" repeat between albums, hence the folder.
+    pub fn lyrics_path(&self, dir: &Path, ext: &str) -> PathBuf {
+        let name = crate::export::named(self.file_stem().as_ref(), ext);
+        if self.album.trim().is_empty() {
+            dir.join(name)
+        } else {
+            dir.join(crate::export::safe_file_name(&self.album))
+                .join(name)
+        }
     }
 }
 
@@ -131,16 +171,75 @@ impl Server {
         getrandom::fill(&mut salt_bytes).map_err(|e| anyhow!("random: {e}"))?;
         let salt: String = salt_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let token = format!("{:x}", md5::compute(format!("{password}{salt}")));
-        let server = Server {
+        let mut server = Server {
             creds: Credentials {
                 url,
                 user: user.trim().to_string(),
                 token,
                 salt,
+                real_names: None,
             },
         };
         let info = server.ping()?;
+        // Other servers report real paths by themselves.
+        let real = if info.kind.eq_ignore_ascii_case("navidrome") {
+            match server.report_real_paths(password) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("could not turn on real file names: {e:#}");
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        server.creds.real_names = Some(real);
         Ok((server, info))
+    }
+
+    /// Navidrome makes up a path from the tags unless "Report Real Path" is on
+    /// for the app. Turn it on for this user's Tranza entry. That setting is
+    /// only in Navidrome's own API, which needs a normal sign-in (what its web
+    /// page does); the session is used here and dropped.
+    fn report_real_paths(&self, password: &str) -> Result<()> {
+        const AUTH: &str = "x-nd-authorization";
+        let agent = http_agent();
+        let login: Value = agent
+            .post(&format!("{}/auth/login", self.creds.url))
+            .header("user-agent", USER_AGENT)
+            .send_json(serde_json::json!({
+                "username": self.creds.user, "password": password
+            }))?
+            .body_mut()
+            .read_json()?;
+        let bearer = format!("Bearer {}", str_of(&login, "token"));
+        let user_id = str_of(&login, "id");
+        let url = format!("{}/api/player", self.creds.url);
+        let mine = || -> Result<Vec<Value>> {
+            let players: Value = agent
+                .get(&url)
+                .header(AUTH, &bearer)
+                .call()?
+                .body_mut()
+                .read_json()?;
+            Ok(list(Some(&players))
+                .into_iter()
+                .filter(|p| str_of(p, "client") == CLIENT && str_of(p, "userId") == user_id)
+                .collect())
+        };
+        let is_on = |p: &Value| p.get("reportRealPath").and_then(Value::as_bool) == Some(true);
+        for mut player in mine()?.into_iter().filter(|p| !is_on(p)) {
+            player["reportRealPath"] = Value::Bool(true);
+            agent
+                .put(&format!("{url}/{}", str_of(&player, "id")))
+                .header(AUTH, &bearer)
+                .send_json(&player)?;
+        }
+        let after = mine()?;
+        if after.is_empty() || !after.iter().all(is_on) {
+            bail!("the server did not keep the setting");
+        }
+        Ok(())
     }
 
     pub fn from_credentials(creds: Credentials) -> Server {
@@ -154,6 +253,7 @@ impl Server {
     fn request(&self, endpoint: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
         http_agent()
             .get(&format!("{}/rest/{endpoint}", self.creds.url))
+            .header("user-agent", USER_AGENT)
             .query("u", &self.creds.user)
             .query("t", &self.creds.token)
             .query("s", &self.creds.salt)
@@ -435,6 +535,7 @@ fn song(v: &Value) -> Song {
         track: u32_of(v, "track"),
         duration: u32_of(v, "duration"),
         suffix: str_of(v, "suffix"),
+        path: str_of(v, "path"),
     }
 }
 
@@ -482,5 +583,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.file_stem(), "$NOT - Why_");
+        let at = |path: &str| Song {
+            path: path.into(),
+            album: "PER ARDUA: 1".into(),
+            ..s.clone()
+        };
+        // The file's own name, whatever the tags say.
+        assert_eq!(
+            at("/music/kruzer/PER ARDUA/06 - WEET JE HOEVEEL PIJN DAT DOET_.wav").file_stem(),
+            "06 - WEET JE HOEVEEL PIJN DAT DOET_"
+        );
+        assert_eq!(
+            at("7. Violent Crimes...flac").file_stem(),
+            "7. Violent Crimes.."
+        );
+        assert_eq!(
+            at("a/01 - Intro.wav").lyrics_path(Path::new("out"), "lrc"),
+            Path::new("out").join("PER ARDUA_ 1").join("01 - Intro.lrc")
+        );
     }
 }

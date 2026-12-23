@@ -163,6 +163,7 @@ mod tests {
                 start_ms: start,
                 end_ms: end,
                 text: text.into(),
+                words: Vec::new(),
             },
             logp_sum: mean * 4.0,
             tokens: 4,

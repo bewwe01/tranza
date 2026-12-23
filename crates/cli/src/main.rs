@@ -28,6 +28,9 @@ struct Cli {
 enum Command {
     /// Transcribe one or more audio files (or folders) to lyrics.
     Transcribe(TranscribeArgs),
+    /// Make a timed .lrc from songs whose lyrics you already have: in the
+    /// song's tags, in a .txt/.lrc next to it, or given with --lyrics.
+    Sync(SyncArgs),
     /// List or download Whisper models.
     Models {
         #[command(subcommand)]
@@ -82,15 +85,66 @@ struct TranscribeArgs {
     /// Don't use the graphics card, even in a GPU build.
     #[arg(long)]
     no_gpu: bool,
-    /// Skip vocal isolation (faster, less accurate on busy mixes).
+    /// Skip vocal isolation (faster, less accurate on busy mixes, and much
+    /// less exact .lrc times).
     #[arg(long)]
     no_isolate: bool,
+    /// For .lrc: keep Whisper's rough line times instead of timing each line
+    /// exactly from the vocals.
+    #[arg(long)]
+    no_align: bool,
+    /// Show .lrc lines this many milliseconds early.
+    #[arg(long, default_value_t = 0, value_name = "MS")]
+    lead: u64,
     /// Prime Whisper with a short "song lyrics" prompt (experimental).
     #[arg(long)]
     prompt: bool,
     /// Print the lyrics to the terminal too.
     #[arg(long)]
     print: bool,
+}
+
+#[derive(clap::Args)]
+struct SyncArgs {
+    /// Audio files or folders (folders are searched recursively).
+    #[arg(required = true)]
+    inputs: Vec<PathBuf>,
+    /// The lyrics as a text or .lrc file (only with a single song).
+    #[arg(long, value_name = "FILE")]
+    lyrics: Option<PathBuf>,
+    /// Write the .lrc here instead of next to each audio file.
+    #[arg(short, long)]
+    out_dir: Option<PathBuf>,
+    /// Overwrite existing .lrc files.
+    #[arg(long)]
+    overwrite: bool,
+    /// How much of the CPU to use: full, balanced (half) or light (a quarter).
+    #[arg(long, default_value = "full")]
+    cpu: CpuUsage,
+    /// Exact number of CPU threads (overrides --cpu).
+    #[arg(short, long)]
+    threads: Option<usize>,
+    /// Don't use the graphics card.
+    #[arg(long)]
+    no_gpu: bool,
+    /// The files are vocals already: don't isolate them. On a full mix this
+    /// makes the times much less exact.
+    #[arg(long)]
+    no_isolate: bool,
+    /// Show lines this many milliseconds early.
+    #[arg(long, default_value_t = 0, value_name = "MS")]
+    lead: u64,
+    /// Print the .lrc to the terminal too.
+    #[arg(long)]
+    print: bool,
+}
+
+impl SyncArgs {
+    fn thread_count(&self) -> usize {
+        self.threads
+            .filter(|&t| t > 0)
+            .unwrap_or_else(|| self.cpu.threads())
+    }
 }
 
 fn threads_text(n: usize) -> String {
@@ -125,6 +179,7 @@ fn run(cli: Cli) -> Result<()> {
             download(model).map(|_| ())
         }
         Command::Transcribe(args) => transcribe(args),
+        Command::Sync(args) => sync(args),
     }
 }
 
@@ -226,7 +281,12 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
     }
 
     let model_path = resolve_model(&args.model)?;
-    let separator = load_separator(&args)?;
+    let separator = load_separator(args.no_isolate, args.thread_count(), !args.no_gpu)?;
+    let aligner = if formats.contains(&Format::Lrc) && !args.no_align {
+        load_aligner(args.thread_count())?
+    } else {
+        None
+    };
     eprintln!("Loading model {}", model_path.display());
     let use_gpu = !args.no_gpu;
     match tranza_core::device::gpu_name().filter(|_| use_gpu) {
@@ -263,6 +323,7 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
         if let Err(e) = transcribe_one(
             &transcriber,
             separator.as_ref(),
+            aligner.as_ref(),
             file,
             &targets,
             &args,
@@ -285,12 +346,12 @@ type Separator = tranza_core::separate::Separator;
 enum Separator {}
 
 #[cfg(feature = "separation")]
-fn load_separator(args: &TranscribeArgs) -> Result<Option<Separator>> {
-    if args.no_isolate {
+fn load_separator(no_isolate: bool, threads: usize, use_gpu: bool) -> Result<Option<Separator>> {
+    if no_isolate {
         return Ok(None);
     }
     let path = download(&models::VOCALS)?;
-    let sep = Separator::load(&path, args.thread_count(), !args.no_gpu)?;
+    let sep = Separator::load(&path, threads, use_gpu)?;
     if sep.uses_gpu() {
         eprintln!("Vocal isolation runs on the GPU");
     }
@@ -298,8 +359,53 @@ fn load_separator(args: &TranscribeArgs) -> Result<Option<Separator>> {
 }
 
 #[cfg(not(feature = "separation"))]
-fn load_separator(_: &TranscribeArgs) -> Result<Option<Separator>> {
+fn load_separator(_: bool, _: usize, _: bool) -> Result<Option<Separator>> {
     Ok(None)
+}
+
+#[cfg(feature = "separation")]
+type Aligner = tranza_core::align::Aligner;
+#[cfg(not(feature = "separation"))]
+enum Aligner {}
+
+#[cfg(feature = "separation")]
+fn load_aligner(threads: usize) -> Result<Option<Aligner>> {
+    let path = download(&models::ALIGN)?;
+    Ok(Some(Aligner::load(&path, threads)?))
+}
+
+#[cfg(not(feature = "separation"))]
+fn load_aligner(_: usize) -> Result<Option<Aligner>> {
+    Ok(None)
+}
+
+/// Exact line times from the vocals. `guided`: the lines' times are Whisper's
+/// and close; otherwise they are known lyrics without times.
+fn time_lines(
+    aligner: &Aligner,
+    samples: &[f32],
+    lines: &mut [cleanup::Line],
+    guided: bool,
+    prefix: &str,
+) -> Result<usize> {
+    #[cfg(feature = "separation")]
+    {
+        let bar = ProgressBar::new(100).with_style(
+            ProgressStyle::with_template("{msg} timing lines {bar:30} {pos}%").unwrap(),
+        );
+        bar.set_message(prefix.to_string());
+        let never = AtomicBool::new(false);
+        let em = aligner.emissions(samples, &never, &mut |p| {
+            bar.set_position((p * 100.0) as u64)
+        })?;
+        bar.finish_and_clear();
+        Ok(tranza_core::align::retime(&em, lines, guided))
+    }
+    #[cfg(not(feature = "separation"))]
+    {
+        let _ = (samples, lines, guided, prefix);
+        match *aligner {}
+    }
 }
 
 /// Whisper input for one song: isolated vocals if a separator is loaded.
@@ -327,9 +433,11 @@ fn whisper_input(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transcribe_one(
     transcriber: &Transcriber,
     separator: Option<&Separator>,
+    aligner: Option<&Aligner>,
     file: &Path,
     targets: &[(Format, PathBuf)],
     args: &TranscribeArgs,
@@ -355,16 +463,29 @@ fn transcribe_one(
     };
     let transcript = transcriber.transcribe(&samples, &opts)?;
     bar.finish_and_clear();
+    if let Some(dir) = std::env::var_os("TRANZA_DUMP_WORDS") {
+        dump_words(Path::new(&dir), file, &transcript)?;
+    }
 
     let lines = cleanup::tidy(&transcript);
+    let mut timed = lines.clone();
+    if let Some(aligner) = aligner {
+        time_lines(aligner, &samples, &mut timed, true, prefix)?;
+    }
+    export::shift_earlier(&mut timed, args.lead);
     let info = SongInfo {
         title: song.title.clone(),
         artist: song.artist.clone(),
     };
     for (format, path) in targets {
+        let lines = if *format == Format::Lrc {
+            &timed
+        } else {
+            &lines
+        };
         std::fs::write(
             path,
-            export::render(&lines, *format, &info, &transcript.language),
+            export::render(lines, *format, &info, &transcript.language),
         )
         .with_context(|| format!("cannot write {}", path.display()))?;
     }
@@ -382,5 +503,122 @@ fn transcribe_one(
     if args.print {
         println!("{}", export::to_txt(&lines));
     }
+    Ok(())
+}
+
+fn sync(args: SyncArgs) -> Result<()> {
+    let files = collect_inputs(&args.inputs)?;
+    if files.is_empty() {
+        bail!("no audio files found");
+    }
+    let given = match &args.lyrics {
+        Some(_) if files.len() > 1 => bail!("--lyrics works with one song at a time"),
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            let lines = tranza_core::lyrics::parse(&text);
+            if lines.is_empty() {
+                bail!("{} has no lyric lines", path.display());
+            }
+            Some(lines)
+        }
+        None => None,
+    };
+    if let Some(dir) = &args.out_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    let use_gpu = !args.no_gpu;
+    let separator = load_separator(args.no_isolate, args.thread_count(), use_gpu)?;
+    let Some(aligner) = load_aligner(args.thread_count())? else {
+        bail!("this build has no lyrics timing (built without ONNX Runtime)");
+    };
+
+    let mut failures = 0;
+    for (i, file) in files.iter().enumerate() {
+        let prefix = format!(
+            "[{}/{}] {}",
+            i + 1,
+            files.len(),
+            file.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let target = export::output_path(file, args.out_dir.as_deref(), Format::Lrc);
+        if !args.overwrite && target.exists() {
+            eprintln!(
+                "{prefix}: {} exists, skipping (use --overwrite)",
+                target.display()
+            );
+            continue;
+        }
+        let result = (|| -> Result<()> {
+            let started = Instant::now();
+            let song = audio::decode(file)?;
+            let (mut lines, source) = match &given {
+                Some(lines) => (
+                    lines.clone(),
+                    args.lyrics.clone().unwrap().display().to_string(),
+                ),
+                None => {
+                    let (lines, source) = tranza_core::lyrics::find(
+                        file,
+                        song.lyrics.as_deref(),
+                        args.out_dir.as_deref(),
+                    )
+                    .context("no lyrics found: not in the tags, and no .txt or .lrc with the same name (use --lyrics, or transcribe instead)")?;
+                    (lines, source.describe())
+                }
+            };
+            let samples = whisper_input(separator.as_ref(), &song, &prefix)?;
+            let placed = time_lines(&aligner, &samples, &mut lines, false, &prefix)?;
+            export::shift_earlier(&mut lines, args.lead);
+            let info = SongInfo {
+                title: song.title.clone(),
+                artist: song.artist.clone(),
+            };
+            let lrc = export::to_lrc(&lines, &info, "");
+            std::fs::write(&target, &lrc)
+                .with_context(|| format!("cannot write {}", target.display()))?;
+            eprintln!(
+                "{prefix}: {placed} of {} lines timed from {source}, {:.0}s audio in {:.1}s → {}",
+                lines.len(),
+                song.duration_secs(),
+                started.elapsed().as_secs_f64(),
+                target.display()
+            );
+            if args.print {
+                println!("{lrc}");
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("{prefix}: {e:#}");
+            failures += 1;
+        }
+    }
+    if failures > 0 {
+        bail!("{failures} of {} files failed", files.len());
+    }
+    Ok(())
+}
+
+/// Debugging aid (TRANZA_DUMP_WORDS=dir): the raw segments and word timings
+/// as `<song>.words.tsv`, one word per line: segment, start ms, end ms, text.
+fn dump_words(dir: &Path, file: &Path, transcript: &tranza_core::Transcript) -> Result<()> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (i, seg) in transcript.segments.iter().enumerate() {
+        writeln!(
+            out,
+            "#{i}\t{}\t{}\t{}",
+            seg.start_ms,
+            seg.end_ms,
+            seg.text.trim()
+        )?;
+        for w in &seg.words {
+            writeln!(out, "{i}\t{}\t{}\t{}", w.start_ms, w.end_ms, w.text)?;
+        }
+    }
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(format!("{stem}.words.tsv")), out)?;
     Ok(())
 }

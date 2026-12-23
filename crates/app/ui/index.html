@@ -19,12 +19,20 @@
       </header>
 
       <div class="settings">
-        <label class="field">
+        <div class="field">
+          <span>Mode</span>
+          <div class="seg" id="mode">
+            <button data-v="transcribe" title="Write down the lyrics from the audio.">Transcribe</button>
+            <button data-v="sync" title="You already have the lyrics (pasted, in the song's tags, or a .txt next to it): Tranza times every line into an .lrc.">Sync my lyrics</button>
+          </div>
+        </div>
+
+        <label class="field" id="model-row">
           <span>Model</span>
           <select id="model"></select>
         </label>
 
-        <div class="field">
+        <div class="field" id="language-row">
           <span>Language</span>
           <div class="seg" id="language">
             <button data-v="auto">Auto</button>
@@ -38,7 +46,7 @@
           <span>Vocals</span>
           <label class="toggle">
             <input type="checkbox" id="isolate" />
-            <span>Isolate vocals first <em class="muted">— much better on busy mixes, about twice as slow</em></span>
+            <span>Isolate vocals first <em class="muted" id="isolate-note"></em></span>
           </label>
         </div>
 
@@ -59,12 +67,21 @@
           </div>
         </div>
 
-        <div class="field">
+        <div class="field" id="format-row">
           <span>Save as</span>
           <div class="seg" id="format">
             <button data-v="txt">.txt</button>
             <button data-v="lrc">.lrc (timed)</button>
             <button data-v="both">Both</button>
+          </div>
+        </div>
+
+        <div class="field" id="lead-row">
+          <span>Timing</span>
+          <div class="seg" id="lead" title="When each .lrc line shows up. Exact is when the singing starts; earlier gives you a moment to read ahead.">
+            <button data-v="0">Exact</button>
+            <button data-v="200">0.2 s early</button>
+            <button data-v="500">0.5 s early</button>
           </div>
         </div>
 
@@ -150,7 +167,21 @@
     <section class="right">
       <div id="empty" class="empty">
         <p>Lyrics appear here.</p>
-        <p class="muted">Add a song, press <b>Transcribe</b>, then pick it in the list.</p>
+        <p class="muted" id="empty-hint">Add a song, press <b>Transcribe</b>, then pick it in the list.</p>
+      </div>
+      <div id="editor" class="viewer" hidden>
+        <div class="viewer-head">
+          <div>
+            <h2 id="e-title"></h2>
+            <p id="e-meta" class="muted"></p>
+          </div>
+          <div class="viewer-actions">
+            <button id="e-load" class="secondary">Load file…</button>
+            <button id="e-clear" class="secondary">Clear</button>
+          </div>
+        </div>
+        <textarea id="e-text" class="lyrics lyrics-edit" spellcheck="false"
+          placeholder="Paste the lyrics here, one line per sung line. Blank lines between verses are fine; [Chorus]-style labels and .lrc timestamps are ignored."></textarea>
       </div>
       <div id="viewer" class="viewer" hidden>
         <div class="viewer-head">
@@ -159,6 +190,10 @@
             <p id="v-meta" class="muted"></p>
           </div>
           <div class="viewer-actions">
+            <div class="seg small-seg" id="v-view" hidden>
+              <button data-v="txt">Plain</button>
+              <button data-v="lrc">Timed</button>
+            </div>
             <button id="copy" class="secondary">Copy</button>
             <button id="show" class="secondary">Show file</button>
           </div>

@@ -12,16 +12,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
-use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::TensorRef;
 use realfft::num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
 use crate::audio::{self, Decoded};
+use crate::onnx::{cpu_session, gpu_session};
 
 /// The model's sample rate.
 pub const SAMPLE_RATE: u32 = 44_100;
@@ -182,57 +182,6 @@ fn run_session(session: &mut Session, input: &[f32]) -> Result<Vec<f32>> {
         .try_extract_tensor::<f32>()
         .map_err(|e| anyhow!("separation output: {e}"))?;
     Ok(data.to_vec())
-}
-
-/// ONNX Runtime allows one environment per process, and it can't be rebuilt
-/// once dropped, so keep it for good: the separator is reloaded when the GPU
-/// or CPU settings change.
-fn environment() -> Result<&'static Environment> {
-    static ENV: OnceLock<Environment> = OnceLock::new();
-    if let Some(env) = ENV.get() {
-        return Ok(env);
-    }
-    let env = ort::init()
-        .with_name("tranza")
-        .build()
-        .map_err(|e| anyhow!("ONNX Runtime: {e}"))?;
-    Ok(ENV.get_or_init(|| env))
-}
-
-fn cpu_session(model_path: &Path, threads: usize) -> Result<Session> {
-    Session::builder(environment()?)
-        .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
-        .and_then(|mut b| b.commit_from_file(model_path))
-        .map_err(|e| anyhow!("cannot load {}: {e}", model_path.display()))
-}
-
-/// A DirectML session on the default GPU, or `None` when there is none.
-#[cfg(windows)]
-fn gpu_session(model_path: &Path, threads: usize) -> Option<Session> {
-    use ort::ep::DirectML;
-    // DirectML needs sequential execution without memory patterns.
-    let env = environment().ok()?;
-    let result = Session::builder(env)
-        .and_then(|b| b.with_intra_threads(threads).map_err(Into::into))
-        .and_then(|b| b.with_memory_pattern(false).map_err(Into::into))
-        .and_then(|b| b.with_parallel_execution(false).map_err(Into::into))
-        .and_then(|b| {
-            b.with_execution_providers([DirectML::default().build().error_on_failure()])
-                .map_err(Into::into)
-        })
-        .and_then(|mut b| b.commit_from_file(model_path));
-    match result {
-        Ok(s) => Some(s),
-        Err(e) => {
-            eprintln!("vocal isolation: no GPU ({e}), using the CPU");
-            None
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn gpu_session(_model_path: &Path, _threads: usize) -> Option<Session> {
-    None
 }
 
 impl Transforms {

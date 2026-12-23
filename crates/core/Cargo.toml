@@ -38,3 +38,7 @@ getrandom.workspace = true
 # Windows ONNX Runtime builds include DirectML, which runs vocal isolation on any GPU.
 [target.'cfg(windows)'.dependencies]
 ort = { workspace = true, optional = true, features = ["directml"] }
+
+[[example]]
+name = "vocals"
+required-features = ["separation"]

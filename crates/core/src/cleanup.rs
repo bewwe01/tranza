@@ -83,6 +83,43 @@ pub fn split_timed(text: &str, start_ms: u64, end_ms: u64) -> Vec<(String, u64, 
     out
 }
 
+/// [`split_timed`], but each line starts when its first word is sung, from
+/// the segment's word timings. Lines whose first word can't be found in them
+/// (cleanup changed it) keep the proportional estimate.
+pub fn split_timed_words(text: &str, seg: &crate::Segment) -> Vec<(String, u64, u64)> {
+    let mut lines = split_timed(text, seg.start_ms, seg.end_ms);
+    if seg.words.is_empty() {
+        return lines;
+    }
+    let words: Vec<String> = seg.words.iter().map(|w| word_key(&w.text)).collect();
+    let mut next = 0usize;
+    for (piece, start, _) in lines.iter_mut() {
+        let piece_words: Vec<String> = piece.split_whitespace().map(word_key).collect();
+        let Some(first) = piece_words.first() else {
+            continue;
+        };
+        // Look a few words ahead: cleanup may have dropped some ("[Music]", "♪").
+        if let Some(k) = (next..(next + 6).min(words.len())).find(|&k| &words[k] == first) {
+            *start = seg.words[k].start_ms;
+            next = k + piece_words.len();
+        }
+    }
+    // Ends: the next line's start, the segment end for the last.
+    for i in 0..lines.len() {
+        let end = lines.get(i + 1).map(|l| l.1).unwrap_or(seg.end_ms);
+        lines[i].2 = end.max(lines[i].1);
+    }
+    lines
+}
+
+/// A word reduced to letters and digits, for matching cleaned text to tokens.
+fn word_key(w: &str) -> String {
+    w.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// The text part of [`split_timed`].
 pub fn split_lines(text: &str) -> Vec<String> {
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -150,9 +187,7 @@ pub fn tidy(transcript: &Transcript) -> Vec<Line> {
             continue;
         };
 
-        for (i, (piece, start_ms, end_ms)) in split_timed(&text, seg.start_ms, seg.end_ms)
-            .into_iter()
-            .enumerate()
+        for (i, (piece, start_ms, end_ms)) in split_timed_words(&text, seg).into_iter().enumerate()
         {
             let is_repeat = lines
                 .last()
@@ -181,7 +216,37 @@ pub fn tidy(transcript: &Transcript) -> Vec<Line> {
             last_end = Some(end_ms);
         }
     }
+    drop_looped_blocks(&mut lines);
     lines
+}
+
+/// Whisper sometimes loops over two or three lines ("I want to go away /
+/// Far from here / I want to go away / ..." for a minute). Keep a block of
+/// up to three lines at most `MAX_REPEATS` times in a row.
+fn drop_looped_blocks(lines: &mut Vec<Line>) {
+    for k in 2..=3 {
+        let mut i = 0;
+        while i + 2 * k <= lines.len() {
+            // How many times does lines[i..i+k] repeat back to back from i?
+            let same_block = |a: usize, b: usize, lines: &[Line]| {
+                (0..k).all(|j| same_line(&lines[a + j].text, &lines[b + j].text))
+            };
+            let distinct = (1..k).any(|j| !same_line(&lines[i].text, &lines[i + j].text));
+            let mut reps = 1;
+            while distinct
+                && i + (reps + 1) * k <= lines.len()
+                && same_block(i, i + reps * k, lines)
+            {
+                reps += 1;
+            }
+            if reps > MAX_REPEATS {
+                let from = i + MAX_REPEATS * k;
+                let to = i + reps * k;
+                lines.drain(from..to);
+            }
+            i += 1;
+        }
+    }
 }
 
 /// Clean one segment's text; `None` when nothing worth keeping is left.
@@ -280,6 +345,7 @@ pub fn seg(start_ms: u64, end_ms: u64, text: &str) -> Segment {
         start_ms,
         end_ms,
         text: text.to_string(),
+        words: Vec::new(),
     }
 }
 
@@ -325,6 +391,28 @@ mod tests {
     }
 
     #[test]
+    fn alternating_loops_are_cut() {
+        let mut segs = vec![seg(0, 1000, "Ik moet nu weg")];
+        for i in 0..20u64 {
+            let t = 1000 + i * 1000;
+            let text = if i % 2 == 0 {
+                "I want to go away"
+            } else {
+                "Far from here"
+            };
+            segs.push(seg(t, t + 1000, text));
+        }
+        segs.push(seg(30_000, 31_000, "Einde"));
+        let t = Transcript {
+            language: "nl".into(),
+            segments: segs,
+        };
+        let texts: Vec<String> = tidy(&t).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts.len(), 1 + 2 * MAX_REPEATS + 1);
+        assert_eq!(texts.last().unwrap(), "Einde");
+    }
+
+    #[test]
     fn splits_long_segments_into_lines() {
         assert_eq!(
             split_lines(
@@ -347,6 +435,19 @@ mod tests {
     #[test]
     fn split_timing_covers_segment() {
         let parts = split_timed("one two three, four five six", 1000, 3000);
+        let mut timed = seg(1000, 3000, "one two three, four five six");
+        timed.words = ["One", "two", "three,", "four", "five", "six"]
+            .iter()
+            .zip([1000, 1200, 1400, 2300, 2500, 2700])
+            .map(|(w, t)| crate::Word {
+                start_ms: t,
+                end_ms: t + 200,
+                text: w.to_string(),
+            })
+            .collect();
+        let by_word = split_timed_words("one two three, four five six", &timed);
+        assert_eq!(by_word[1].1, 2300, "second line starts at its first word");
+        assert_eq!(by_word[0].2, 2300);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].1, 1000);
         assert_eq!(parts[1].2, 3000);

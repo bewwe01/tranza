@@ -6,12 +6,13 @@ use std::sync::{Arc, Once};
 
 use anyhow::{anyhow, bail, Result};
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext,
+    WhisperContextParameters, WhisperState,
 };
 
 use crate::audio::WHISPER_SAMPLE_RATE;
 use crate::mixed::{self, Scored};
-use crate::{Language, Segment, Transcript};
+use crate::{Language, Segment, Transcript, Word};
 
 /// Languages auto-detect prefers. Dutch singing is often mistaken for
 /// Afrikaans or German, and English with an accent for many things, so a
@@ -77,6 +78,17 @@ impl Transcriber {
         }
         let mut params = WhisperContextParameters::default();
         params.use_gpu = use_gpu;
+        // Word timings: DTW over the model's alignment heads finds when each
+        // token is sung, much closer than the segment timestamps. It needs the
+        // model's head layout, so only for the standard models we can name.
+        if let Some(preset) = dtw_preset(model_path) {
+            params.dtw_parameters(DtwParameters {
+                mode: DtwMode::ModelPreset {
+                    model_preset: preset,
+                },
+                ..DtwParameters::default()
+            });
+        }
         let path = model_path
             .to_str()
             .ok_or_else(|| anyhow!("model path is not valid UTF-8"))?;
@@ -177,10 +189,18 @@ impl Transcriber {
         params.set_print_realtime(false);
         params.set_print_special(false);
         params.set_print_timestamps(false);
-        // Lyrics repeat; carrying context between windows makes Whisper loop.
+        // Lyrics repeat; carrying text between windows makes Whisper loop.
+        // `no_context` only clears what came before this call: from one
+        // 30-second window to the next, text is still carried over unless
+        // the context length is zero (which would drop the prompt too).
         params.set_no_context(true);
+        if !opts.lyrics_prompt {
+            params.set_n_max_text_ctx(0);
+        }
         params.set_suppress_blank(true);
         params.set_suppress_nst(true);
+        // Per-token times: the fallback when DTW has none.
+        params.set_token_timestamps(true);
         if opts.lyrics_prompt {
             params.set_initial_prompt(Language::lyrics_prompt(language));
         }
@@ -218,6 +238,7 @@ impl Transcriber {
                 .map(|s| s.into_owned())
                 .unwrap_or_default();
             let (mut logp_sum, mut tokens) = (0.0f32, 0u32);
+            let mut words = WordBuilder::default();
             for t in 0..seg.n_tokens() {
                 let Some(tok) = seg.get_token(t) else {
                     continue;
@@ -227,6 +248,13 @@ impl Transcriber {
                 }
                 logp_sum += tok.token_probability().max(1e-6).ln();
                 tokens += 1;
+                let data = tok.token_data();
+                let at = if data.t_dtw >= 0 && std::env::var_os("TRANZA_T0").is_none() {
+                    data.t_dtw
+                } else {
+                    data.t0
+                };
+                words.push(tok.to_bytes().unwrap_or_default(), at, data.t1);
             }
             // whisper.cpp timestamps are in centiseconds.
             out.push(Scored {
@@ -234,6 +262,7 @@ impl Transcriber {
                     start_ms: seg.start_timestamp().max(0) as u64 * 10,
                     end_ms: seg.end_timestamp().max(0) as u64 * 10,
                     text,
+                    words: words.finish(),
                 },
                 logp_sum,
                 tokens,
@@ -366,4 +395,70 @@ mod tests {
         let w = loudest_windows(&s, 30 * rate, 2);
         assert_eq!(w, vec![60 * rate, 120 * rate]);
     }
+}
+
+/// Joins tokens into words: a token starting with a space starts a new word.
+/// Bytes are collected first because one character can span two tokens.
+#[derive(Default)]
+struct WordBuilder {
+    words: Vec<(Vec<u8>, i64, i64)>,
+}
+
+impl WordBuilder {
+    /// `at` and `end` are whisper.cpp centiseconds.
+    fn push(&mut self, bytes: &[u8], at: i64, end: i64) {
+        let starts_word = bytes.first() == Some(&b' ') || self.words.is_empty();
+        if starts_word {
+            self.words.push((bytes.to_vec(), at, end));
+        } else if let Some(last) = self.words.last_mut() {
+            last.0.extend_from_slice(bytes);
+            last.2 = last.2.max(end);
+        }
+    }
+
+    fn finish(self) -> Vec<Word> {
+        self.words
+            .into_iter()
+            .filter_map(|(bytes, at, end)| {
+                let text = String::from_utf8_lossy(&bytes).trim().to_string();
+                (!text.is_empty()).then(|| Word {
+                    start_ms: at.max(0) as u64 * 10,
+                    end_ms: end.max(at).max(0) as u64 * 10,
+                    text,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The alignment-head preset for a standard ggml model file, from its name.
+fn dtw_preset(path: &Path) -> Option<DtwModelPreset> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let name = name.strip_prefix("ggml-")?;
+    let preset = if name.starts_with("large-v3-turbo") {
+        DtwModelPreset::LargeV3Turbo
+    } else if name.starts_with("large-v3") {
+        DtwModelPreset::LargeV3
+    } else if name.starts_with("large-v2") {
+        DtwModelPreset::LargeV2
+    } else if name.starts_with("medium.en") {
+        DtwModelPreset::MediumEn
+    } else if name.starts_with("medium") {
+        DtwModelPreset::Medium
+    } else if name.starts_with("small.en") {
+        DtwModelPreset::SmallEn
+    } else if name.starts_with("small") {
+        DtwModelPreset::Small
+    } else if name.starts_with("base.en") {
+        DtwModelPreset::BaseEn
+    } else if name.starts_with("base") {
+        DtwModelPreset::Base
+    } else if name.starts_with("tiny.en") {
+        DtwModelPreset::TinyEn
+    } else if name.starts_with("tiny") {
+        DtwModelPreset::Tiny
+    } else {
+        return None;
+    };
+    Some(preset)
 }

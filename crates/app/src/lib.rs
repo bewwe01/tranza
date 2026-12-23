@@ -12,7 +12,7 @@ use tranza_core::device::{self, CpuUsage};
 use tranza_core::export::{self, Format, SongInfo};
 use tranza_core::subsonic::{self, Credentials, Server, Song};
 use tranza_core::transcribe::{Options, Transcriber};
-use tranza_core::{audio, cleanup, models, Language};
+use tranza_core::{audio, cleanup, lyrics, models, Language};
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -36,6 +36,11 @@ pub struct Settings {
     pub cpu: CpuUsage,
     /// Use the graphics card where this build can.
     pub gpu: bool,
+    /// "transcribe" (lyrics from the audio) or "sync" (time the user's own
+    /// lyrics into an .lrc).
+    pub mode: String,
+    /// Show .lrc lines this many milliseconds early.
+    pub lead_ms: u64,
 }
 
 impl Default for Settings {
@@ -56,12 +61,21 @@ impl Default for Settings {
             server: None,
             cpu: CpuUsage::Full,
             gpu: true,
+            mode: "transcribe".into(),
+            lead_ms: 0,
         }
     }
 }
 
 impl Settings {
+    fn syncing(&self) -> bool {
+        self.mode == "sync"
+    }
+
     fn formats(&self) -> Vec<Format> {
+        if self.syncing() {
+            return vec![Format::Lrc];
+        }
         match self.format.as_str() {
             "lrc" => vec![Format::Lrc],
             "both" => vec![Format::Txt, Format::Lrc],
@@ -95,6 +109,8 @@ struct Engine {
 
 #[cfg(feature = "separation")]
 type Separator = tranza_core::separate::Separator;
+#[cfg(feature = "separation")]
+type Aligner = tranza_core::align::Aligner;
 
 pub struct AppState {
     settings: Mutex<Settings>,
@@ -102,6 +118,9 @@ pub struct AppState {
     #[cfg(feature = "separation")]
     /// Keyed by (threads, gpu): both are fixed when the model loads.
     separator: Mutex<Option<((usize, bool), Arc<Separator>)>>,
+    #[cfg(feature = "separation")]
+    /// The lyrics timing model, keyed by its thread count.
+    aligner: Mutex<Option<(usize, Arc<Aligner>)>>,
     cancel: Arc<AtomicBool>,
     busy: AtomicBool,
     models_dir: PathBuf,
@@ -138,6 +157,8 @@ struct Snapshot {
     extensions: &'static [&'static str],
     /// Whether this build includes vocal isolation.
     can_isolate: bool,
+    /// Whether this build can time lyrics exactly (needs the same runtime).
+    can_align: bool,
     /// Where lyrics of server songs go when no folder is chosen.
     server_out_dir: String,
     /// What can run on the graphics card in this build, and the card found.
@@ -167,7 +188,7 @@ fn gpu_info() -> GpuInfo {
 #[derive(Serialize, Clone, Default)]
 struct JobEvent {
     index: usize,
-    /// queued | loading | downloading | decoding | isolating | transcribing | done | skipped | error | cancelled
+    /// queued | loading | downloading | decoding | isolating | transcribing | timing | done | skipped | error | cancelled
     stage: &'static str,
     progress: i32,
     /// What the step is doing right now, e.g. "on the graphics card" or "12 of 31 MB".
@@ -176,6 +197,8 @@ struct JobEvent {
     audio_seconds: Option<f64>,
     message: Option<String>,
     lyrics: Option<String>,
+    /// The timed version, when an .lrc was made.
+    lrc: Option<String>,
     language: Option<String>,
     outputs: Vec<String>,
     seconds: Option<f64>,
@@ -201,6 +224,7 @@ fn get_state(state: State<AppState>) -> Snapshot {
         settings,
         extensions: audio::SUPPORTED_EXTENSIONS,
         can_isolate: cfg!(feature = "separation"),
+        can_align: cfg!(feature = "separation"),
         server_out_dir: server_out_dir(None).display().to_string(),
         gpu: gpu_info(),
     }
@@ -303,8 +327,80 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Item {
-    File { path: String },
-    Server { song: Song },
+    File {
+        path: String,
+        /// Lyrics the user typed or pasted (sync mode).
+        #[serde(default)]
+        lyrics: Option<String>,
+    },
+    Server {
+        song: Song,
+        #[serde(default)]
+        lyrics: Option<String>,
+    },
+}
+
+impl Item {
+    fn pasted_lyrics(&self) -> Option<&str> {
+        match self {
+            Item::File { lyrics, .. } | Item::Server { lyrics, .. } => {
+                lyrics.as_deref().filter(|t| !t.trim().is_empty())
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FoundLyrics {
+    text: String,
+    /// Where they came from, in words.
+    source: String,
+}
+
+/// Lyrics already there for a local song: in its tags or a .txt/.lrc next to
+/// it (or in the chosen output folder). Shown so the user can check them.
+#[tauri::command]
+async fn find_lyrics(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Option<FoundLyrics>, String> {
+    let out_dir = state
+        .settings
+        .lock()
+        .unwrap()
+        .out_dir
+        .clone()
+        .map(PathBuf::from);
+    blocking(move || {
+        let path = PathBuf::from(path);
+        let tags = audio::read_tags(&path).unwrap_or_default();
+        Ok(
+            lyrics::find(&path, tags.lyrics.as_deref(), out_dir.as_deref()).map(
+                |(lines, source)| FoundLyrics {
+                    text: lyrics_text(&lines),
+                    source: source.describe(),
+                },
+            ),
+        )
+    })
+    .await
+}
+
+/// A lyrics file the user picked in the sync editor.
+#[tauri::command]
+fn read_lyrics_file(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 1_000_000 {
+        return Err("That file is too large to be lyrics".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(lyrics_text(&lyrics::parse(&text)))
+}
+
+/// Lines back to plain text, blank lines between stanzas.
+fn lyrics_text(lines: &[cleanup::Line]) -> String {
+    export::to_txt(lines)
 }
 
 /// Lyrics of server songs: the chosen folder, else Documents/Tranza Lyrics.
@@ -533,7 +629,71 @@ fn separator_for(
     Ok(sep)
 }
 
-/// Whisper input for one song: isolated vocals when enabled, else the plain mix.
+#[cfg(feature = "separation")]
+fn aligner_for(
+    app: &AppHandle,
+    state: &AppState,
+    settings: &Settings,
+) -> anyhow::Result<Arc<Aligner>> {
+    let key = settings.cpu.threads();
+    let mut slot = state.aligner.lock().unwrap();
+    if let Some((k, a)) = slot.as_ref() {
+        if *k == key {
+            return Ok(a.clone());
+        }
+    }
+    *slot = None;
+    let path = ensure_model(app, state, models::ALIGN.id)?;
+    let aligner = Arc::new(Aligner::load(&path, key)?);
+    *slot = Some((key, aligner.clone()));
+    Ok(aligner)
+}
+
+/// Exact line times from the vocals ("timing" step). `guided`: the lines
+/// are Whisper's, with rough times; otherwise known lyrics without times.
+/// Returns how many lines the aligner placed; 0 in builds without it.
+fn time_lines(
+    app: &AppHandle,
+    state: &AppState,
+    settings: &Settings,
+    samples: &[f32],
+    lines: &mut [cleanup::Line],
+    guided: bool,
+    index: usize,
+) -> anyhow::Result<usize> {
+    #[cfg(feature = "separation")]
+    {
+        let aligner = aligner_for(app, state, settings)?;
+        let detail = cpu_detail(settings);
+        let mut last = -1;
+        let em = aligner.emissions(samples, &state.cancel, &mut |p| {
+            let pct = (p * 100.0) as i32;
+            if pct != last {
+                last = pct;
+                let _ = app.emit(
+                    "job",
+                    JobEvent {
+                        index,
+                        stage: "timing",
+                        progress: pct,
+                        detail: Some(detail.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+        })?;
+        Ok(tranza_core::align::retime(&em, lines, guided))
+    }
+    #[cfg(not(feature = "separation"))]
+    {
+        let _ = (app, state, settings, samples, lines, guided, index);
+        Ok(0)
+    }
+}
+
+/// Whisper input for one song: isolated vocals when enabled, else the plain
+/// mix. Making an .lrc always isolates: timing lines against the full mix is
+/// far less exact.
 fn whisper_input(
     app: &AppHandle,
     state: &AppState,
@@ -542,7 +702,7 @@ fn whisper_input(
     index: usize,
 ) -> anyhow::Result<Vec<f32>> {
     #[cfg(feature = "separation")]
-    if settings.isolate {
+    if settings.isolate || settings.formats().contains(&Format::Lrc) {
         let sep = separator_for(app, state, settings)?;
         let detail = if sep.uses_gpu() {
             "on the graphics card".to_string()
@@ -598,13 +758,19 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
     };
     let cancelled = || state.cancel.load(Ordering::Relaxed);
 
-    emit(JobEvent {
-        index: 0,
-        stage: "loading",
-        message: Some("Loading model…".into()),
-        ..Default::default()
-    });
-    let transcriber = match engine_for(app, state, settings) {
+    let syncing = settings.syncing();
+    if !syncing {
+        emit(JobEvent {
+            index: 0,
+            stage: "loading",
+            message: Some("Loading model…".into()),
+            ..Default::default()
+        });
+    }
+    let transcriber = match (!syncing)
+        .then(|| engine_for(app, state, settings))
+        .transpose()
+    {
         Ok(t) => t,
         Err(e) => {
             let stage = if cancelled() { "cancelled" } else { "error" };
@@ -640,7 +806,7 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
             continue;
         }
         let targets: Vec<(Format, PathBuf)> = match item {
-            Item::File { path } => formats
+            Item::File { path, .. } => formats
                 .iter()
                 .map(|&f| {
                     (
@@ -649,11 +815,16 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                     )
                 })
                 .collect(),
-            Item::Server { song } => {
+            Item::Server { song, .. } => {
                 let dir = server_out_dir(out_dir.as_deref());
                 formats
                     .iter()
-                    .map(|&f| (f, dir.join(song.file_stem()).with_extension(f.extension())))
+                    .map(|&f| {
+                        (
+                            f,
+                            dir.join(export::named(song.file_stem().as_ref(), f.extension())),
+                        )
+                    })
                     .collect()
             }
         };
@@ -679,8 +850,8 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
         let mut temp_file: Option<PathBuf> = None;
         let result = (|| -> anyhow::Result<JobEvent> {
             let (path, tags) = match item {
-                Item::File { path } => (PathBuf::from(path), None),
-                Item::Server { song } => {
+                Item::File { path, .. } => (PathBuf::from(path), None),
+                Item::Server { song, .. } => {
                     let creds = settings
                         .server
                         .clone()
@@ -731,6 +902,80 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
                 ..Default::default()
             });
             let song = audio::decode(&path)?;
+            let info = tags.unwrap_or(SongInfo {
+                title: song.title.clone(),
+                artist: song.artist.clone(),
+            });
+            let write = |out: &Path, text: &str| -> anyhow::Result<()> {
+                if let Some(dir) = out.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(out, text)?;
+                Ok(())
+            };
+
+            let Some(transcriber) = transcriber.as_ref() else {
+                // Sync: the user's lyrics, timed from the vocals.
+                let (mut lines, source) = match item.pasted_lyrics() {
+                    Some(text) => (lyrics::parse(text), "pasted lyrics".to_string()),
+                    None => {
+                        let local = match item {
+                            Item::File { path, .. } => Some(PathBuf::from(path)),
+                            Item::Server { .. } => None,
+                        };
+                        let found = match &local {
+                            Some(p) => lyrics::find(p, song.lyrics.as_deref(), out_dir.as_deref()),
+                            None => song
+                                .lyrics
+                                .as_deref()
+                                .map(lyrics::parse)
+                                .filter(|l| !l.is_empty())
+                                .map(|l| (l, lyrics::Source::Embedded)),
+                        };
+                        let (lines, source) = found.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "No lyrics found for this song: select it and paste them, or switch to Transcribe"
+                            )
+                        })?;
+                        (lines, source.describe())
+                    }
+                };
+                if lines.is_empty() {
+                    anyhow::bail!("The lyrics are empty");
+                }
+                let samples = whisper_input(app, state, settings, &song, index)?;
+                emit(JobEvent {
+                    index,
+                    stage: "timing",
+                    audio_seconds: Some(song.duration_secs()),
+                    ..Default::default()
+                });
+                let placed = time_lines(app, state, settings, &samples, &mut lines, false, index)?;
+                export::shift_earlier(&mut lines, settings.lead_ms);
+                let lrc = export::to_lrc(&lines, &info, "");
+                for (_, out) in &targets {
+                    write(out, &lrc)?;
+                }
+                return Ok(JobEvent {
+                    index,
+                    stage: "done",
+                    progress: 100,
+                    lyrics: Some(export::to_txt(&lines)),
+                    lrc: Some(lrc),
+                    outputs: targets
+                        .iter()
+                        .map(|(_, p)| p.display().to_string())
+                        .collect(),
+                    message: Some(format!(
+                        "{placed} of {} lines timed, from {source}",
+                        lines.len()
+                    )),
+                    seconds: Some(started.elapsed().as_secs_f64()),
+                    audio_seconds: Some(song.duration_secs()),
+                    ..Default::default()
+                });
+            };
+
             let samples = whisper_input(app, state, settings, &song, index)?;
             let detail = whisper_detail(settings);
             emit(JobEvent {
@@ -762,24 +1007,35 @@ fn run_batch(app: &AppHandle, state: &AppState, settings: &Settings, files: &[It
             };
             let transcript = transcriber.transcribe(&samples, &opts)?;
             let lines = cleanup::tidy(&transcript);
-            let info = tags.unwrap_or(SongInfo {
-                title: song.title.clone(),
-                artist: song.artist.clone(),
-            });
+            let wants_lrc = targets.iter().any(|(f, _)| *f == Format::Lrc);
+            let mut timed = lines.clone();
+            if wants_lrc && !lines.is_empty() {
+                emit(JobEvent {
+                    index,
+                    stage: "timing",
+                    audio_seconds: Some(song.duration_secs()),
+                    ..Default::default()
+                });
+                time_lines(app, state, settings, &samples, &mut timed, true, index)?;
+            }
+            export::shift_earlier(&mut timed, settings.lead_ms);
+            let mut lrc = None;
             for (format, out) in &targets {
-                if let Some(dir) = out.parent() {
-                    std::fs::create_dir_all(dir)?;
+                let text = match format {
+                    Format::Lrc => export::to_lrc(&timed, &info, &transcript.language),
+                    Format::Txt => export::to_txt(&lines),
+                };
+                write(out, &text)?;
+                if *format == Format::Lrc {
+                    lrc = Some(text);
                 }
-                std::fs::write(
-                    out,
-                    export::render(&lines, *format, &info, &transcript.language),
-                )?;
             }
             Ok(JobEvent {
                 index,
                 stage: "done",
                 progress: 100,
                 lyrics: Some(export::to_txt(&lines)),
+                lrc,
                 language: Some(transcript.language),
                 outputs: targets
                     .iter()
@@ -826,6 +1082,8 @@ pub fn run() {
                 engine: Mutex::new(None),
                 #[cfg(feature = "separation")]
                 separator: Mutex::new(None),
+                #[cfg(feature = "separation")]
+                aligner: Mutex::new(None),
                 cancel: Arc::new(AtomicBool::new(false)),
                 busy: AtomicBool::new(false),
                 models_dir: models_dir(&handle),
@@ -849,6 +1107,8 @@ pub fn run() {
             server_search,
             reveal,
             download_model,
+            find_lyrics,
+            read_lyrics_file,
             transcribe
         ])
         .run(tauri::generate_context!())

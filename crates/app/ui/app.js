@@ -8,6 +8,7 @@ const STAGE_TEXT = {
   queued: 'Waiting', loading: 'Loading model…', downloading: 'Downloading', decoding: 'Reading audio…',
   isolating: 'Isolating vocals',
   transcribing: 'Transcribing',
+  timing: 'Timing lines',
   done: 'Done', skipped: 'Already done', error: 'Failed', cancelled: 'Cancelled',
 };
 const LANG_NAME = { en: 'English', nl: 'Dutch', 'nl+en': 'Dutch + English', 'en+nl': 'English + Dutch' };
@@ -23,12 +24,16 @@ let selected = -1;
 let busy = false;
 let download = null; // { model, done, total }
 // Fixed when a batch starts, so progress matches the settings it runs with.
-let run = { isolate: false, mixed: false, started: 0 };
+let run = { isolate: false, mixed: false, sync: false, align: false, started: 0 };
 let canIsolate = false;
+let canAlign = false;
+// Which version the lyrics pane shows when both exist: 'txt' or 'lrc'.
+let view = 'txt';
 
 // Rough share of a song's time per step, for the overall percentage.
-const STEP_WEIGHT = { downloading: 8, decoding: 2, isolating: 45, transcribing: 45 };
-const ACTIVE = ['loading', 'downloading', 'decoding', 'isolating', 'transcribing'];
+const STEP_WEIGHT = { downloading: 8, decoding: 2, isolating: 45, transcribing: 45, timing: 12 };
+const ACTIVE = ['loading', 'downloading', 'decoding', 'isolating', 'transcribing', 'timing'];
+const MEASURED = ['downloading', 'isolating', 'transcribing', 'timing'];
 const FINISHED = ['done', 'skipped', 'error', 'cancelled'];
 
 function stepsFor(it) {
@@ -36,7 +41,8 @@ function stepsFor(it) {
   if (it.kind === 'server') steps.push('downloading');
   steps.push('decoding');
   if (run.isolate) steps.push('isolating');
-  steps.push('transcribing');
+  if (!run.sync) steps.push('transcribing');
+  if (run.align) steps.push('timing');
   return steps;
 }
 
@@ -98,6 +104,7 @@ function detailLine(it) {
     decoding: 'Reading the audio',
     isolating: 'Removing the music',
     transcribing: 'Listening for lyrics',
+    timing: 'Timing each line to the vocals',
   }[it.stage];
   if (what) parts.push(what);
   if (it.stage === 'transcribing' && run.mixed) {
@@ -132,6 +139,7 @@ async function init() {
   busy = snap.busy;
   $('isolate-row').hidden = !snap.can_isolate;
   canIsolate = snap.can_isolate;
+  canAlign = snap.can_align;
   renderGpu(snap.gpu);
   serverOutDir = snap.server_out_dir;
   $('formats').textContent = 'mp3, flac, wav, ogg, opus, m4a and more';
@@ -166,6 +174,11 @@ $('tabs').addEventListener('click', (e) => {
 
 // ---------------------------------------------------------------- settings
 
+// Exact .lrc timing is measured on the isolated vocals.
+function needsVocals() {
+  return canAlign && (settings.mode === 'sync' || settings.format !== 'txt');
+}
+
 function renderSettings() {
   const sel = $('model');
   sel.innerHTML = '';
@@ -178,10 +191,23 @@ function renderSettings() {
   }
   sel.value = settings.model;
   sel.title = models.find((m) => m.id === settings.model)?.description ?? '';
-  for (const id of ['language', 'format', 'cpu']) {
+  for (const id of ['language', 'format', 'cpu', 'mode']) {
     for (const b of $(id).querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === settings[id]);
   }
-  $('isolate').checked = !!settings.isolate;
+  for (const b of $('lead').querySelectorAll('button')) b.classList.toggle('on', Number(b.dataset.v) === (settings.lead_ms || 0));
+  const sync = settings.mode === 'sync';
+  // The sync mode needs the timing model, which comes with vocal isolation.
+  $('mode').closest('.field').hidden = !canAlign;
+  for (const id of ['model-row', 'language-row', 'format-row']) $(id).hidden = sync;
+  $('lead-row').hidden = !canAlign || (!sync && settings.format === 'txt');
+  $('empty-hint').innerHTML = sync
+    ? 'Add a song, check its lyrics here, then press <b>Make .lrc</b>.'
+    : 'Add a song, press <b>Transcribe</b>, then pick it in the list.';
+  $('isolate').checked = !!settings.isolate || needsVocals();
+  $('isolate').disabled = busy || needsVocals();
+  $('isolate-note').textContent = needsVocals()
+    ? '— always on for .lrc, the timing needs it'
+    : '— much better on busy mixes, about twice as slow';
   $('gpu').checked = !!settings.gpu;
   $('reset-out').hidden = !settings.out_dir;
   renderOutDir();
@@ -213,6 +239,19 @@ for (const id of ['language', 'format', 'cpu']) {
     if (v) saveSettings({ [id]: v });
   });
 }
+$('mode').addEventListener('click', (e) => {
+  const v = e.target.closest('button')?.dataset.v;
+  if (!v || v === settings.mode) return;
+  // Results of the other mode don't apply any more.
+  for (const it of items) {
+    if (FINISHED.includes(it.stage)) Object.assign(it, { stage: 'queued', progress: 0, message: null, lyrics: null, lrc: null });
+  }
+  saveSettings({ mode: v }).then(render);
+});
+$('lead').addEventListener('click', (e) => {
+  const v = e.target.closest('button')?.dataset.v;
+  if (v != null) saveSettings({ lead_ms: Number(v) });
+});
 $('pick-out').addEventListener('click', async () => {
   const dir = await dialog.open({ directory: true, title: 'Save lyrics to…' });
   if (dir) saveSettings({ out_dir: dir });
@@ -263,14 +302,17 @@ $('start').addEventListener('click', async () => {
   // Re-run everything that isn't finished; finished songs are kept as they are.
   const todo = items.filter((i) => !['done', 'skipped'].includes(i.stage));
   const jobs = todo.length ? todo : items;
-  for (const i of jobs) Object.assign(i, { stage: 'queued', progress: 0, message: null, detail: null, stageStart: 0 });
+  for (const i of jobs) Object.assign(i, { stage: 'queued', progress: 0, message: null, detail: null, stageStart: 0, lrc: null });
   batch = jobs;
   startRun();
   busy = true;
   render();
   try {
     await invoke('transcribe', {
-      items: jobs.map((i) => (i.kind === 'server' ? { kind: 'server', song: i.song } : { kind: 'file', path: i.path })),
+      items: jobs.map((i) => {
+        const lyrics = run.sync && i.pasted?.trim() ? i.pasted : null;
+        return i.kind === 'server' ? { kind: 'server', song: i.song, lyrics } : { kind: 'file', path: i.path, lyrics };
+      }),
     });
   } catch (e) {
     busy = false;
@@ -281,7 +323,14 @@ $('start').addEventListener('click', async () => {
 $('cancel').addEventListener('click', () => invoke('cancel'));
 
 function startRun() {
-  run = { isolate: canIsolate && !!settings.isolate, mixed: settings.language === 'mixed', started: Date.now() };
+  const sync = settings.mode === 'sync';
+  run = {
+    isolate: canIsolate && (!!settings.isolate || needsVocals()),
+    mixed: !sync && settings.language === 'mixed',
+    sync,
+    align: needsVocals(),
+    started: Date.now(),
+  };
 }
 
 // Elapsed time and estimates move even between progress events.
@@ -302,6 +351,7 @@ function onJob(ev) {
   if (ev.audio_seconds) item.audioSeconds = ev.audio_seconds;
   if (ev.message !== undefined) item.message = ev.message;
   if (ev.lyrics != null) item.lyrics = ev.lyrics;
+  if (ev.lrc != null) item.lrc = ev.lrc;
   if (ev.language) item.language = ev.language;
   if (ev.outputs?.length) item.outputs = ev.outputs;
   if (ev.seconds) item.seconds = ev.seconds;
@@ -337,7 +387,7 @@ function render() {
     const right = document.createElement('span');
     right.className = `state ${it.stage}`;
     let label = STAGE_TEXT[it.stage] ?? it.stage;
-    const measured = ['downloading', 'isolating', 'transcribing'].includes(it.stage);
+    const measured = MEASURED.includes(it.stage);
     if (measured) label += ` ${it.progress || 0}%`;
     if (it.stage === 'done' && it.language) label += ` · ${LANG_NAME[it.language] ?? it.language}`;
     right.textContent = label;
@@ -375,7 +425,7 @@ function render() {
     }
     if (it.message && ['error', 'done'].includes(it.stage)) {
       const m = document.createElement('div');
-      m.className = 'msg';
+      m.className = it.stage === 'error' ? 'msg' : 'msg info';
       m.textContent = it.message;
       li.appendChild(m);
     }
@@ -386,30 +436,103 @@ function render() {
   $('queue-count').textContent = n ? `${n} song${n === 1 ? '' : 's'}` : 'No songs yet';
   $('clear').hidden = !n || busy;
   $('start').disabled = !n || busy;
-  $('start').textContent = busy ? 'Working…' : 'Transcribe';
+  $('start').textContent = busy ? 'Working…' : settings?.mode === 'sync' ? 'Make .lrc' : 'Transcribe';
   $('cancel').hidden = !busy;
-  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'isolate', 'gpu', 'add-all']) $(id).disabled = busy;
+  for (const id of ['add-files', 'add-folder', 'model', 'pick-out', 'gpu', 'add-all', 'e-load', 'e-clear']) $(id).disabled = busy;
+  if (settings) $('isolate').disabled = busy || needsVocals();
+  $('e-text').readOnly = busy;
   for (const b of document.querySelectorAll('.seg button')) b.disabled = busy;
 
   renderViewer();
   renderStatus();
 }
 
+// The song whose lyrics the editor holds, so typing isn't undone by re-renders.
+let editorKey = null;
+
 function renderViewer() {
   const it = items[selected];
-  const has = it && it.lyrics != null;
-  $('empty').hidden = has;
+  const sync = settings?.mode === 'sync';
+  const editing = sync && it && !['done', 'skipped'].includes(it.stage);
+  const has = it && it.lyrics != null && !editing;
+  $('editor').hidden = !editing;
+  $('empty').hidden = has || editing;
   $('viewer').hidden = !has;
+  if (editing) return renderEditor(it);
+  editorKey = null;
   if (!has) return;
   $('v-title').textContent = it.kind === 'server' ? it.name : it.name.replace(/\.[^.]+$/, '');
   const meta = [];
   if (it.language) meta.push(LANG_NAME[it.language] ?? it.language);
   if (it.seconds) meta.push(`${Math.round(it.seconds)} s`);
-  if (it.outputs?.length) meta.push(it.outputs[0]);
+  if (it.outputs?.length) meta.push(it.outputs[it.lrc && view === 'lrc' ? it.outputs.length - 1 : 0]);
   $('v-meta').textContent = meta.join(' · ');
-  $('v-text').textContent = it.lyrics || 'No vocals recognised in this song.';
+  const both = it.lrc != null && it.lyrics != null && !sync;
+  $('v-view').hidden = !both;
+  const showLrc = it.lrc != null && (sync || view === 'lrc' || !both);
+  for (const b of $('v-view').querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === (showLrc ? 'lrc' : 'txt'));
+  $('v-text').textContent = (showLrc ? it.lrc : it.lyrics) || 'No vocals recognised in this song.';
   $('show').disabled = !it.outputs?.length;
 }
+
+function renderEditor(it) {
+  $('e-title').textContent = it.kind === 'server' ? it.name : it.name.replace(/\.[^.]+$/, '');
+  const box = $('e-text');
+  if (editorKey !== it.key) {
+    editorKey = it.key;
+    box.value = it.pasted ?? it.found?.text ?? '';
+    if (it.kind === 'file' && it.found === undefined && it.pasted === undefined) {
+      it.found = 'pending';
+      invoke('find_lyrics', { path: it.path }).then((f) => {
+        it.found = f ?? null;
+        if (editorKey === it.key && it.pasted === undefined) box.value = f?.text ?? '';
+        renderEditorMeta(it);
+      }).catch(() => { it.found = null; renderEditorMeta(it); });
+    }
+  }
+  renderEditorMeta(it);
+}
+
+function renderEditorMeta(it) {
+  let meta;
+  if (it.pasted?.trim() && it.pasted !== it.found?.text) meta = 'Your text · used for this song';
+  else if (it.found === 'pending') meta = 'Looking for lyrics…';
+  else if (it.found) meta = `Found ${it.found.source} · edit if needed`;
+  else if (it.kind === 'server') meta = 'Uses the lyrics in the song file if it has them, or paste them here';
+  else meta = 'No lyrics found in the song or next to it: paste them here';
+  $('e-meta').textContent = meta;
+  if (it.stage === 'error' && it.message) $('e-meta').textContent = it.message;
+}
+
+$('e-text').addEventListener('input', () => {
+  const it = items[selected];
+  if (!it) return;
+  it.pasted = $('e-text').value;
+  renderEditorMeta(it);
+});
+$('e-clear').addEventListener('click', () => {
+  const it = items[selected];
+  if (!it) return;
+  it.pasted = '';
+  $('e-text').value = '';
+  renderEditorMeta(it);
+  $('e-text').focus();
+});
+$('e-load').addEventListener('click', async () => {
+  const it = items[selected];
+  const file = await dialog.open({ title: 'Choose a lyrics file', filters: [{ name: 'Lyrics', extensions: ['txt', 'lrc'] }] });
+  if (!file || !it) return;
+  try {
+    const text = await invoke('read_lyrics_file', { path: file });
+    it.pasted = text;
+    if (items[selected] === it) $('e-text').value = text;
+    renderEditorMeta(it);
+  } catch (e) { setStatus(String(e)); }
+});
+$('v-view').addEventListener('click', (e) => {
+  const v = e.target.closest('button')?.dataset.v;
+  if (v) { view = v; renderViewer(); }
+});
 
 let statusText = '';
 function setStatus(t) { statusText = t; renderStatus(); }
@@ -444,7 +567,7 @@ function renderStatus() {
 $('copy').addEventListener('click', async () => {
   const it = items[selected];
   if (!it?.lyrics) return;
-  await navigator.clipboard.writeText(it.lyrics);
+  await navigator.clipboard.writeText($('v-text').textContent);
   $('copy').textContent = 'Copied';
   setTimeout(() => ($('copy').textContent = 'Copy'), 1200);
 });

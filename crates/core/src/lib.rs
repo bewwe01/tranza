@@ -8,13 +8,18 @@
 //! Everything here is platform-neutral: the CLI, the desktop app and the
 //! Android app all call the same functions.
 
+#[cfg(feature = "separation")]
+pub mod align;
 pub mod audio;
 pub mod cleanup;
 pub mod device;
 pub mod export;
 pub mod language;
+pub mod lyrics;
 pub mod mixed;
 pub mod models;
+#[cfg(feature = "separation")]
+mod onnx;
 #[cfg(feature = "separation")]
 pub mod separate;
 pub mod subsonic;
@@ -23,9 +28,20 @@ pub mod transcribe;
 
 pub use language::Language;
 
-/// One line of the transcript, with timings in milliseconds from the start.
-#[derive(Debug, Clone, PartialEq)]
+/// One stretch of the transcript, with timings in milliseconds from the start.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Segment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+    /// The segment's words with their own timings, when the model gave them.
+    /// Lines that start inside a segment take their time from these.
+    pub words: Vec<Word>,
+}
+
+/// One word and when it is sung.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Word {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,

@@ -41,6 +41,8 @@ pub struct Audio {
     pub samples: Vec<f32>,
     pub title: Option<String>,
     pub artist: Option<String>,
+    /// Unsynced lyrics from the tags, if the file has them.
+    pub lyrics: Option<String>,
 }
 
 impl Audio {
@@ -58,6 +60,8 @@ pub struct Decoded {
     pub sample_rate: u32,
     pub title: Option<String>,
     pub artist: Option<String>,
+    /// Unsynced lyrics from the tags, if the file has them.
+    pub lyrics: Option<String>,
 }
 
 impl Decoded {
@@ -90,6 +94,7 @@ impl Decoded {
             samples: self.whisper_samples()?,
             title: self.title,
             artist: self.artist,
+            lyrics: self.lyrics,
         })
     }
 }
@@ -106,8 +111,35 @@ pub fn load(path: &Path) -> Result<Audio> {
     decode(path)?.into_audio()
 }
 
-/// Decode `path`, keeping two channels at the original sample rate.
-pub fn decode(path: &Path) -> Result<Decoded> {
+/// The tags of a song, without decoding its audio.
+#[derive(Debug, Clone, Default)]
+pub struct Tags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    /// Unsynced lyrics, if the file has them.
+    pub lyrics: Option<String>,
+}
+
+impl Tags {
+    fn read(&mut self, rev: &symphonia::core::meta::MetadataRevision) {
+        for tag in rev.tags() {
+            match tag.std_key {
+                Some(StandardTagKey::TrackTitle) if self.title.is_none() => {
+                    self.title = tag_text(&tag.value)
+                }
+                Some(StandardTagKey::Artist) if self.artist.is_none() => {
+                    self.artist = tag_text(&tag.value)
+                }
+                _ if self.lyrics.is_none() && is_lyrics_tag(tag) => {
+                    self.lyrics = tag_text(&tag.value)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn probe(path: &Path) -> Result<(Box<dyn symphonia::core::formats::FormatReader>, Tags)> {
     let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
 
@@ -126,26 +158,32 @@ pub fn decode(path: &Path) -> Result<Decoded> {
         .map_err(|e| anyhow!("{}: not a supported audio file ({e})", path.display()))?;
 
     // Tags can live in the container header (probe metadata) or the stream itself.
-    let mut title = None;
-    let mut artist = None;
-    let mut read_tags = |rev: &symphonia::core::meta::MetadataRevision| {
-        for tag in rev.tags() {
-            match tag.std_key {
-                Some(StandardTagKey::TrackTitle) if title.is_none() => title = tag_text(&tag.value),
-                Some(StandardTagKey::Artist) if artist.is_none() => artist = tag_text(&tag.value),
-                _ => {}
-            }
-        }
-    };
+    let mut tags = Tags::default();
     if let Some(meta) = probed.metadata.get() {
         if let Some(rev) = meta.current() {
-            read_tags(rev);
+            tags.read(rev);
         }
     }
     let mut format = probed.format;
     if let Some(rev) = format.metadata().current() {
-        read_tags(rev);
+        tags.read(rev);
     }
+    Ok((format, tags))
+}
+
+/// Read only the tags of `path` (fast: no decoding).
+pub fn read_tags(path: &Path) -> Result<Tags> {
+    probe(path).map(|(_, tags)| tags)
+}
+
+/// Decode `path`, keeping two channels at the original sample rate.
+pub fn decode(path: &Path) -> Result<Decoded> {
+    let (mut format, tags) = probe(path)?;
+    let Tags {
+        title,
+        artist,
+        lyrics,
+    } = tags;
 
     let track = format
         .tracks()
@@ -208,7 +246,24 @@ pub fn decode(path: &Path) -> Result<Decoded> {
         sample_rate,
         title,
         artist,
+        lyrics,
     })
+}
+
+/// Unsynced lyrics: the standard key, or the raw names writers use for it
+/// (ID3 `USLT`, Vorbis `LYRICS`/`UNSYNCEDLYRICS`, MP4 `©lyr`).
+fn is_lyrics_tag(tag: &symphonia::core::meta::Tag) -> bool {
+    if tag.std_key == Some(StandardTagKey::Lyrics) {
+        return true;
+    }
+    let key = tag.key.to_uppercase();
+    key == "USLT"
+        || key.starts_with("USLT:")
+        || key == "LYRICS"
+        || key.starts_with("LYRICS-")
+        || key == "UNSYNCEDLYRICS"
+        || key == "UNSYNCED LYRICS"
+        || key.ends_with("©LYR")
 }
 
 /// Tag text without the NUL padding some writers (e.g. WAV INFO chunks) leave.
@@ -239,10 +294,13 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
         pos += CHUNK;
     }
     // The tail, then flush the filter's delay line with silence.
-    let res = resampler
-        .process_partial(Some(&[&input[pos..]]), None)
-        .map_err(|e| anyhow!("resampler: {e}"))?;
-    out.extend_from_slice(&res[0]);
+    // (An empty tail, when the length is a multiple of CHUNK, is an error.)
+    if pos < input.len() {
+        let res = resampler
+            .process_partial(Some(&[&input[pos..]]), None)
+            .map_err(|e| anyhow!("resampler: {e}"))?;
+        out.extend_from_slice(&res[0]);
+    }
     while out.len() < expected + delay {
         let res = resampler
             .process_partial::<&[f32]>(None, None)
@@ -265,6 +323,12 @@ mod tests {
         (0..(rate as f32 * secs) as usize)
             .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin() * 0.5)
             .collect()
+    }
+
+    #[test]
+    fn resample_takes_whole_chunks() {
+        let out = resample(&vec![0.1; 4096 * 3], 48_000, 16_000).unwrap();
+        assert_eq!(out.len(), 4096);
     }
 
     #[test]

@@ -53,10 +53,28 @@ pub fn to_lrc(lines: &[Line], info: &SongInfo, language: &str) -> String {
         out.push_str(&format!("[la:{language}]\n"));
     }
     out.push_str("[re:Tranza]\n");
-    for line in lines {
+    for (i, line) in lines.iter().enumerate() {
         out.push_str(&format!("[{}]{}\n", lrc_time(line.start_ms), line.text));
+        // An empty line where the singing stops for a while, so players
+        // don't keep the last line lit through an instrumental.
+        if let Some(next) = lines.get(i + 1) {
+            if next.start_ms >= line.end_ms + LRC_GAP_MS && line.end_ms > line.start_ms {
+                out.push_str(&format!("[{}]\n", lrc_time(line.end_ms)));
+            }
+        }
     }
     out
+}
+
+/// A pause this long between two lines gets an empty `.lrc` line.
+const LRC_GAP_MS: u64 = 4_000;
+
+/// Show every line `ms` earlier (some players and people like a lead-in).
+pub fn shift_earlier(lines: &mut [Line], ms: u64) {
+    for line in lines {
+        line.start_ms = line.start_ms.saturating_sub(ms);
+        line.end_ms = line.end_ms.saturating_sub(ms);
+    }
 }
 
 pub fn render(lines: &[Line], format: Format, info: &SongInfo, language: &str) -> String {
@@ -90,7 +108,16 @@ pub fn output_path(audio: &Path, out_dir: Option<&Path>, format: Format) -> Path
     let dir = out_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| audio.parent().map(Path::to_path_buf).unwrap_or_default());
-    dir.join(name).with_extension(format.extension())
+    dir.join(named(&name, format.extension()))
+}
+
+/// `stem.ext`. Unlike `Path::with_extension`, a dot in the name is kept:
+/// "7. Song" becomes "7. Song.lrc", not "7.lrc".
+pub fn named(stem: &std::ffi::OsStr, ext: &str) -> std::ffi::OsString {
+    let mut name = stem.to_os_string();
+    name.push(".");
+    name.push(ext);
+    name
 }
 
 /// A file name that is safe on Windows and Android, e.g. for `Artist - Title.txt`.
@@ -158,6 +185,10 @@ mod tests {
 
     #[test]
     fn output_paths() {
+        assert_eq!(
+            output_path(Path::new("/m/7. Violent Song.flac"), None, Format::Lrc),
+            PathBuf::from("/m/7. Violent Song.lrc")
+        );
         assert_eq!(
             output_path(Path::new("/m/a/song.flac"), None, Format::Txt),
             PathBuf::from("/m/a/song.txt")

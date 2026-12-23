@@ -65,6 +65,10 @@ jobs:
           # runner and falls back to the CPU instead of crashing.
           python -c "import wave; w=wave.open('silence.wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(bytes(16000*2*3)); w.close()"
           TRANZA_MODELS="$PWD/ci-models" /d/g/release/tranza.exe transcribe silence.wav -m tiny --no-isolate --print
+          # The lyrics timing model loads and runs, and writes an .lrc.
+          printf 'First line\nSecond line\n' > words.txt
+          TRANZA_MODELS="$PWD/ci-models" /d/g/release/tranza.exe sync silence.wav --lyrics words.txt --no-isolate --print
+          grep -q 'Second line' silence.lrc
 
       - name: Package
         shell: pwsh
@@ -83,6 +87,8 @@ jobs:
                           won't start (no graphics driver with Vulkan, e.g. in a VM).
           tranza-cli.exe  the command-line tool:  tranza-cli transcribe song.mp3
                           (--cpu light for a quieter PC, --no-gpu to skip the GPU)
+                          tranza-cli sync song.mp3 --lyrics words.txt  makes a
+                          timed .lrc from lyrics you already have
 
           Nothing to install. The speech models download on first use; put a folder
           named "models" next to the exe to keep them here instead.

@@ -16,12 +16,16 @@ use anyhow::{anyhow, bail, Context, Result};
 const WHISPER_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
 const UVR_URL: &str =
     "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/";
+// facebook/wav2vec2-base-960h (Apache-2.0), as int8 ONNX by Xenova.
+const ALIGN_URL: &str = "https://huggingface.co/Xenova/wav2vec2-base-960h/resolve/main/onnx/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelInfo {
     /// Short id used on the command line and in settings.
     pub id: &'static str,
     pub file: &'static str,
+    /// The file's name on the server, when it differs from `file`.
+    pub remote: &'static str,
     /// Folder URL the file is downloaded from.
     pub base_url: &'static str,
     /// Approximate download size in MB (shown before downloading).
@@ -34,6 +38,7 @@ pub const MODELS: &[ModelInfo] = &[
         id: "tiny",
         base_url: WHISPER_URL,
         file: "ggml-tiny-q5_1.bin",
+        remote: "",
         size_mb: 32,
         description: "Fastest, rough. Only for testing.",
     },
@@ -41,6 +46,7 @@ pub const MODELS: &[ModelInfo] = &[
         id: "base",
         base_url: WHISPER_URL,
         file: "ggml-base-q5_1.bin",
+        remote: "",
         size_mb: 60,
         description: "Fast, weak on Dutch singing.",
     },
@@ -48,6 +54,7 @@ pub const MODELS: &[ModelInfo] = &[
         id: "small",
         base_url: WHISPER_URL,
         file: "ggml-small-q5_1.bin",
+        remote: "",
         size_mb: 190,
         description: "Good balance. Default on phones.",
     },
@@ -55,6 +62,7 @@ pub const MODELS: &[ModelInfo] = &[
         id: "medium",
         base_url: WHISPER_URL,
         file: "ggml-medium-q5_0.bin",
+        remote: "",
         size_mb: 540,
         description: "Accurate, slow on phones.",
     },
@@ -62,6 +70,7 @@ pub const MODELS: &[ModelInfo] = &[
         id: "large-v3-turbo",
         base_url: WHISPER_URL,
         file: "ggml-large-v3-turbo-q5_0.bin",
+        remote: "",
         size_mb: 575,
         description: "Best accuracy for its speed. Default on desktop.",
     },
@@ -69,6 +78,7 @@ pub const MODELS: &[ModelInfo] = &[
         id: "large-v3-turbo-q8",
         base_url: WHISPER_URL,
         file: "ggml-large-v3-turbo-q8_0.bin",
+        remote: "",
         size_mb: 875,
         description: "Slightly more accurate, larger.",
     },
@@ -78,9 +88,21 @@ pub const MODELS: &[ModelInfo] = &[
 pub const VOCALS: ModelInfo = ModelInfo {
     id: "vocals",
     file: "Kim_Vocal_2.onnx",
+    remote: "",
     base_url: UVR_URL,
     size_mb: 67,
     description: "Vocal isolation (MDX-Net Kim Vocal 2).",
+};
+
+/// The lyrics aligner (wav2vec2 CTC), which times each line to the
+/// hundredth of a second for .lrc output.
+pub const ALIGN: ModelInfo = ModelInfo {
+    id: "align",
+    file: "wav2vec2-base-960h-int8.onnx",
+    remote: "model_quantized.onnx",
+    base_url: ALIGN_URL,
+    size_mb: 95,
+    description: "Lyrics timing for .lrc (wav2vec2).",
 };
 
 /// Default model for desktops.
@@ -91,13 +113,18 @@ pub const DEFAULT_MOBILE: &str = "small";
 pub fn find(id: &str) -> Option<&'static ModelInfo> {
     MODELS
         .iter()
-        .chain(std::iter::once(&VOCALS))
+        .chain([&VOCALS, &ALIGN])
         .find(|m| m.id.eq_ignore_ascii_case(id) || m.file.eq_ignore_ascii_case(id))
 }
 
 impl ModelInfo {
     pub fn url(&self) -> String {
-        format!("{}{}", self.base_url, self.file)
+        let remote = if self.remote.is_empty() {
+            self.file
+        } else {
+            self.remote
+        };
+        format!("{}{}", self.base_url, remote)
     }
 
     pub fn path_in(&self, dir: &Path) -> PathBuf {

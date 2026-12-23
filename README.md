@@ -23,6 +23,15 @@ output format, and press **Transcribe**. Lyrics show up next to the list and are
 `.txt` / `.lrc`, next to each song or in a folder you choose. Files passed on the command
 line, or via *Open with → Tranza*, are queued at start.
 
+### Sync lyrics you already have
+
+Switch **Mode** to **Sync my lyrics** to turn a song plus its plain lyrics into a timed
+`.lrc`, without transcribing. Tranza uses, in this order: text you paste or load in the
+editor on the right, the lyrics in the song's own tags, or a `.txt` / `.lrc` with the same
+name next to it (so it also re-times an `.lrc` whose times are off). Your words are kept as
+they are; section labels such as `[Chorus]` are left out. For the best result the text
+should match what is sung, including repeated choruses.
+
 ### Navidrome
 
 The **Navidrome** tab signs in to a Navidrome server, or any Subsonic-compatible one
@@ -47,6 +56,10 @@ tranza transcribe song.flac
 
 # A whole folder, Dutch, timed .lrc and plain .txt, into ./lyrics
 tranza transcribe ~/Music/Album -l nl -f both -o lyrics
+
+# Time lyrics you already have (tags, song.txt, or --lyrics) into song.lrc
+tranza sync song.flac
+tranza sync song.flac --lyrics words.txt
 
 # Pick a smaller model on a slow machine
 tranza transcribe song.mp3 -m small
@@ -90,10 +103,24 @@ It runs on ONNX Runtime, linked statically into the exe. For a local build witho
 download, use `--no-default-features --features ort-dynamic` and point `ORT_DYLIB_PATH` at
 an `onnxruntime` library.
 
+## Line timing (`.lrc`)
+
+Whisper only knows roughly when a line is sung. For `.lrc` output a second, small model
+(wav2vec2, 95 MB, downloaded on first use) listens to the isolated vocals and finds where
+the letters of each line are actually sung, to about 0.02 s, so `.lrc` output always
+isolates the vocals. On an English test song with hand-made timing, 86% of the lines land
+within 0.1 s of it (30% before), with a typical error of 0.04 s.
+
+- **Timing** (`--lead MS`) shows every line 0.2 or 0.5 s early, for players without a lead-in.
+- Pauses of 4 seconds or more get an empty line, so the last one doesn't stay lit.
+- Weak spots: overlapping voices, and lines that were misheard. If a line is wrong, fix the
+  text and use **Sync my lyrics** on it.
+
 ## Speed, GPU and noise
 
-Each song goes through up to four steps: download (server songs), reading the audio,
-removing the music (vocal isolation) and Whisper. The app shows the step, the device it
+Each song goes through up to five steps: download (server songs), reading the audio,
+removing the music (vocal isolation), Whisper, and for `.lrc` timing the lines (always on
+the processor, a small step). The app shows the step, the device it
 runs on, its percentage and a time estimate per song, plus overall progress for the batch.
 
 - **GPU.** `Tranza.exe` and `tranza-cli.exe` run Whisper on the graphics card through
@@ -109,9 +136,10 @@ runs on, its percentage and a time estimate per song, plus overall progress for 
 
 `crates/core`: decode (Symphonia + libopus) → vocal isolation (MDX-Net, ONNX Runtime)
 → 16 kHz mono (rubato) → whisper.cpp
-(beam search, no cross-window context, a short "song lyrics" prompt) → clean-up (drops
+(beam search, no text carried from one 30-second window to the next) → clean-up (drops
 `[Music]`, ♪ and subtitle boilerplate such as "Thanks for watching", caps Whisper's
-repetition loops, makes stanza breaks at pauses) → `.txt` / `.lrc`.
+repetition loops, makes stanza breaks at pauses) → for `.lrc`, CTC forced alignment
+(wav2vec2) → `.txt` / `.lrc`.
 
 ## Building
 
@@ -135,4 +163,5 @@ pre-release; a `v*` tag publishes a versioned release. Tests and the Android che
 | 3 | Navidrome / Subsonic source: sign in, browse, search, playlists, batch ✅ |
 | 4 | Boozie Archive source, plus "lyrics already exist" check |
 | 5 | Android APK: document picker, foreground service, `small` model |
+| – | Exact `.lrc` timing, and syncing existing lyrics ✅ |
 | 6 | Vocal isolation ✅ and mixed NL/EN songs ✅ (moved ahead), VAD, polish |
